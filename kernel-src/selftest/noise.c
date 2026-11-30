@@ -128,6 +128,103 @@ bool __init wg_noise_selftest(void)
 
 	memzero_explicit(&scratch, sizeof(scratch));
 
+	/* --- the three-output kdf, against vectors computed outside wolfCrypt ---
+	 *
+	 * This is the test that was missing, and its absence is why 6ytx.48 took
+	 * three sessions to find. Everything here checked transcript ROOTS; the
+	 * chain built on them was checked only by one implementation talking to
+	 * another, and a kernel-to-kernel handshake agrees with itself however
+	 * wrong it is.
+	 *
+	 * The third expansion specifically: it is the one mix_psk asks for, psk2
+	 * is mixed in the response, and the step was hardcoded to SHA-256 while
+	 * the first two followed the suite. Legacy hid it because legacy IS
+	 * SHA-256.
+	 *
+	 * Vectors from oracles/kdf3-sha384-oracle.py in the WOLFGUARD-AGILITY
+	 * project, which uses Python's hmac and hashlib and nothing of ours.
+	 */
+	{
+	/* sha384: HKDF-SHA384 over a 0x01.. chaining key and a 0xf0.. psk. */
+	static const u8 sha384_kdf_ck[48] __initconst = {
+		0x74, 0xf0, 0xbb, 0x8b, 0xe7, 0x2a, 0xe1, 0x0c, 0x0d, 0xc9, 0xea,
+		0x11, 0xb6, 0x08, 0x92, 0xd6, 0x9e, 0x08, 0x0f, 0x50, 0xd1, 0x94,
+		0x05, 0x53, 0x70, 0xa0, 0x0f, 0xda, 0x00, 0xa4, 0x14, 0xfb, 0x0f,
+		0x3f, 0xb2, 0x7b, 0x9f, 0xe1, 0x4e, 0xeb, 0x2f, 0xb1, 0xd3, 0xd2,
+		0x60, 0x2f, 0xb7, 0xb6
+	};
+	static const u8 sha384_kdf_temp[48] __initconst = {
+		0xbc, 0x8e, 0x41, 0x47, 0x15, 0x62, 0xee, 0x2f, 0x46, 0x59, 0xac,
+		0x64, 0xb0, 0xee, 0x09, 0xd7, 0x4f, 0xc1, 0xf9, 0xae, 0xc4, 0xdc,
+		0x48, 0x28, 0xdf, 0x10, 0xe7, 0x13, 0x5f, 0x5e, 0x7a, 0x86, 0x9a,
+		0x4e, 0xd6, 0x80, 0x7c, 0xed, 0x52, 0x1b, 0x83, 0xa7, 0xa9, 0x97,
+		0x8e, 0x42, 0x6d, 0x9d
+	};
+	static const u8 sha384_kdf_key[32] __initconst = {
+		0xbd, 0x3e, 0x49, 0xec, 0xcb, 0x9b, 0x70, 0xc6, 0x49, 0x0c, 0x18,
+		0x53, 0xac, 0x78, 0xdb, 0x1c, 0xf3, 0xc6, 0x96, 0x0f, 0x55, 0xb0,
+		0xac, 0x16, 0xf0, 0x47, 0x91, 0x7d, 0xd4, 0x9d, 0x76, 0x03
+	};
+
+	/* sha256: HKDF-SHA256 over a 0x01.. chaining key and a 0xf0.. psk. */
+	static const u8 sha256_kdf_ck[32] __initconst = {
+		0xaf, 0x6e, 0xfb, 0xfc, 0x6c, 0xf4, 0x1e, 0xc9, 0x56, 0x93, 0xb8,
+		0xec, 0xcc, 0xff, 0x82, 0xec, 0xaa, 0x64, 0x3e, 0xad, 0xd8, 0xeb,
+		0x1f, 0x5c, 0x46, 0x92, 0x6e, 0x4f, 0x29, 0x96, 0x0e, 0xad
+	};
+	static const u8 sha256_kdf_temp[32] __initconst = {
+		0xef, 0xe0, 0xac, 0x17, 0x7f, 0x5f, 0x21, 0x97, 0x80, 0x01, 0x49,
+		0xa4, 0xe3, 0xf8, 0x02, 0xcf, 0x3c, 0xe9, 0xdc, 0xbb, 0xc4, 0x18,
+		0xdb, 0x38, 0x54, 0xaa, 0xbb, 0x68, 0x6a, 0x01, 0x26, 0x47
+	};
+	static const u8 sha256_kdf_key[32] __initconst = {
+		0xb1, 0xf4, 0x5b, 0xf7, 0xb0, 0xa4, 0x1d, 0xa2, 0xcc, 0x7e, 0xfc,
+		0xb1, 0x8a, 0x44, 0xef, 0x7d, 0xff, 0xbc, 0x9a, 0xbf, 0x06, 0x93,
+		0x1e, 0x98, 0x13, 0xf4, 0x5e, 0xe2, 0x91, 0xba, 0xa5, 0x63
+	};
+
+		const struct wg_wire_layout *l384 = wg_suite_sha384.layout;
+		const struct wg_wire_layout *l256 = &wg_wire_compiled_layout;
+		u8 ck[WG_MAX_HASH_LEN], temp[WG_MAX_HASH_LEN];
+		u8 key[NOISE_SYMMETRIC_KEY_LEN];
+		u8 psk[NOISE_SYMMETRIC_KEY_LEN];
+		u8 seed[WG_MAX_HASH_LEN];
+		size_t i;
+
+		for (i = 0; i < sizeof(psk); ++i)
+			psk[i] = (u8)(0xf0 + i);
+
+		/* SHA-384: all three outputs, which is what mix_psk asks for. */
+		for (i = 0; i < l384->hash_len; ++i)
+			seed[i] = (u8)(i + 1);
+		memcpy(ck, seed, l384->hash_len);
+		T(kdf(l384, ck, temp, key, psk, l384->hash_len, l384->hash_len,
+		      sizeof(key), sizeof(psk), ck) == 0,
+		  "the SHA-384 three-output kdf failed outright");
+		T(!memcmp(ck, sha384_kdf_ck, l384->hash_len),
+		  "SHA-384 kdf T(1), the chaining key, does not match the oracle");
+		T(!memcmp(temp, sha384_kdf_temp, l384->hash_len),
+		  "SHA-384 kdf T(2), the psk temp hash, does not match the oracle");
+		T(!memcmp(key, sha384_kdf_key, sizeof(key)),
+		  "SHA-384 kdf T(3), the AEAD key, does not match the oracle: this is 6ytx.48");
+
+		/* SHA-256 too, so a fix to the third expansion cannot quietly
+		 * break the suite that is actually deployed.
+		 */
+		for (i = 0; i < l256->hash_len; ++i)
+			seed[i] = (u8)(i + 1);
+		memcpy(ck, seed, l256->hash_len);
+		T(kdf(l256, ck, temp, key, psk, l256->hash_len, l256->hash_len,
+		      sizeof(key), sizeof(psk), ck) == 0,
+		  "the SHA-256 three-output kdf failed outright");
+		T(!memcmp(ck, sha256_kdf_ck, l256->hash_len),
+		  "SHA-256 kdf T(1) does not match the oracle");
+		T(!memcmp(temp, sha256_kdf_temp, l256->hash_len),
+		  "SHA-256 kdf T(2) does not match the oracle");
+		T(!memcmp(key, sha256_kdf_key, sizeof(key)),
+		  "SHA-256 kdf T(3) does not match the oracle");
+	}
+
 #undef T
 
 	if (success)

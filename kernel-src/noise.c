@@ -474,11 +474,27 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	if (!third_dst || !third_len)
 		goto out;
 
-	/* Expand third key: key = secret, data = second-key || 0x3 */
-	output[WC_SHA256_DIGEST_SIZE] = 3;
+	/* Expand third key: key = secret, data = second-key || 0x3
+	 *
+	 * This step was written against SHA-256 and stayed that way when the
+	 * hash became a suite property: the algorithm was the literal WC_SHA256
+	 * and all three lengths were WC_SHA256_DIGEST_SIZE, while the two
+	 * expansions above already took l->hash_type and hlen. Under SHA-384 it
+	 * therefore appended the counter byte at offset 32 instead of 48, hashed
+	 * 33 bytes of a 48-byte T(2), and keyed with 32 bytes of a 48-byte
+	 * secret.
+	 *
+	 * The only caller that asks for a third output is mix_psk, and psk2 is
+	 * mixed in the RESPONSE, so an initiation agreed and the response did
+	 * not. It passed every test it had: legacy is SHA-256, where the
+	 * hardcoding is accidentally right, and a kernel-to-kernel handshake is
+	 * wrong identically on both ends and so agrees with itself. Only Go and
+	 * Rust disagreed. See 6ytx.48.
+	 */
+	output[hlen] = 3;
 
-	ret = wc_hmac_oneshot_prealloc(wc_hmac, WC_SHA256, output, sizeof(output), output,
-				       WC_SHA256_DIGEST_SIZE + 1, secret, WC_SHA256_DIGEST_SIZE);
+	ret = wc_hmac_oneshot_prealloc(wc_hmac, l->hash_type, output, hlen, output,
+				       hlen + 1, secret, hlen);
 
 	if (ret != 0)
 		goto out;
@@ -486,9 +502,12 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	memcpy(third_dst, output, third_len);
 
 out:
-	/* Clear sensitive data from stack */
-	memzero_explicit(secret, WC_SHA256_DIGEST_SIZE);
-	memzero_explicit(output, WC_SHA256_DIGEST_SIZE + 1);
+	/* Clear sensitive data from stack. The whole buffers, not a hash's worth
+	 * of them: these were also sized at WC_SHA256_DIGEST_SIZE, which left 16
+	 * bytes of a SHA-384 secret and of T(3) on the stack.
+	 */
+	memzero_explicit(secret, sizeof(secret));
+	memzero_explicit(output, sizeof(output));
 
 	if (wc_hmac)
 		free(wc_hmac);
