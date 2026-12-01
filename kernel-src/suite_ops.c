@@ -321,3 +321,174 @@ int wg_suite_ops_check(const struct wg_suite *s)
 }
 
 #undef WG_OPS_WANT
+
+/* ---- stock WireGuard's primitives --------------------------------------- */
+
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+
+/* X25519. One static key pair per device means a device is an X25519 device or
+ * a P-256 device and never both, which wg_suite_index_add enforces; what these
+ * ops buy is that the curve is the suite's rather than the build's.
+ */
+static int x25519_keypair(u8 *private, size_t private_space,
+			  u8 *public, size_t public_space)
+{
+	return wc_curve25519_keypair_exim(private, private_space,
+					  public, public_space);
+}
+
+static int x25519_derive_public(const u8 *private, size_t private_len,
+				u8 *public, size_t public_space)
+{
+	return wc_curve25519_private_to_public_exim(private, private_len,
+						    public, public_space);
+}
+
+static int x25519_shared(u8 *secret, size_t secret_space,
+			 const u8 *private, size_t private_len,
+			 const u8 *public, size_t public_len)
+{
+	return wc_curve25519_shared_secret_exim(secret, secret_space,
+						private, private_len,
+						public, public_len);
+}
+
+const struct wg_dh_ops wg_dh_x25519 = {
+	.public_key_len = CURVE25519_KEYSIZE,
+	.private_key_len = CURVE25519_KEYSIZE,
+	.shared_secret_len = CURVE25519_KEYSIZE,
+	.keypair = x25519_keypair,
+	.derive_public = x25519_derive_public,
+	.shared = x25519_shared,
+};
+
+static int chachapoly_seal(u8 *out, size_t out_space, const u8 *key,
+			   const u8 *in, size_t in_len,
+			   const u8 *ad, size_t ad_len)
+{
+	return wc_ChaChaPoly_oneshot_encrypt(out, out_space, key, in, in_len,
+					     ad, ad_len);
+}
+
+static int chachapoly_open(u8 *out, size_t out_space, const u8 *key,
+			   const u8 *in, size_t in_len,
+			   const u8 *ad, size_t ad_len)
+{
+	return wc_ChaChaPoly_oneshot_decrypt(out, out_space, key, in, in_len,
+					     ad, ad_len);
+}
+
+static bool chachapoly_seal_sg(struct scatterlist *sg, size_t len,
+			       const u8 *ad, size_t ad_len,
+			       u64 counter, const u8 *key)
+{
+	return wc_ChaChaPoly_encrypt_sg_inplace(sg, len, ad, ad_len, counter,
+						key,
+						CHACHA20_POLY1305_AEAD_KEYSIZE);
+}
+
+static bool chachapoly_open_sg(struct scatterlist *sg, size_t len,
+			       const u8 *ad, size_t ad_len,
+			       u64 counter, const u8 *key)
+{
+	return wc_ChaChaPoly_decrypt_sg_inplace(sg, len, ad, ad_len, counter,
+						key,
+						CHACHA20_POLY1305_AEAD_KEYSIZE);
+}
+
+const struct wg_aead_ops wg_aead_chacha20poly1305 = {
+	.key_len = CHACHA20_POLY1305_AEAD_KEYSIZE,
+	.tag_len = CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE,
+	.seal = chachapoly_seal,
+	.open = chachapoly_open,
+	.seal_sg = chachapoly_seal_sg,
+	.open_sg = chachapoly_open_sg,
+};
+
+/* The cookie reply's AEAD is a DIFFERENT algorithm from the transcript's, which
+ * is the whole reason a suite carries two: XChaCha20-Poly1305 takes a 24-byte
+ * nonce, and a random nonce is what the cookie key needs, since that key is
+ * derived from the responder's static public key and never changes.
+ */
+static int xchachapoly_cookie_seal(u8 *out, size_t out_space, const u8 *key,
+				   const u8 *nonce, const u8 *in, size_t in_len,
+				   const u8 *ad, size_t ad_len)
+{
+	return wc_XChaChaPoly_oneshot_encrypt(out, out_space, key,
+					      nonce, XCHACHA20_POLY1305_AEAD_NONCE_SIZE,
+					      in, in_len, ad, ad_len);
+}
+
+static int xchachapoly_cookie_open(u8 *out, size_t out_space, const u8 *key,
+				   const u8 *nonce, const u8 *in, size_t in_len,
+				   const u8 *ad, size_t ad_len)
+{
+	return wc_XChaChaPoly_oneshot_decrypt(out, out_space, key,
+					      nonce, XCHACHA20_POLY1305_AEAD_NONCE_SIZE,
+					      in, in_len, ad, ad_len);
+}
+
+const struct wg_cookie_aead_ops wg_cookie_aead_xchacha20poly1305 = {
+	.key_len = CHACHA20_POLY1305_AEAD_KEYSIZE,
+	.tag_len = CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE,
+	.nonce_len = XCHACHA20_POLY1305_AEAD_NONCE_SIZE,
+	.seal = xchachapoly_cookie_seal,
+	.open = xchachapoly_cookie_open,
+};
+
+/* BLAKE2s, and the three constructions stock builds on it. This is the family
+ * the whole ops mechanism exists for: BLAKE2s is absent from wolfCrypt's
+ * generic hash dispatch AND from its HMAC dispatch, so none of these can be
+ * reached by a wc_HashType, and they are three different constructions rather
+ * than one with different widths.
+ */
+static int blake2s_hash2(const struct wg_hash_ops *h, u8 *out,
+			 const u8 *a, size_t a_len,
+			 const u8 *b, size_t b_len)
+{
+	return wc_blake2s_hash2(out, h->digest_len, a, a_len, b, b_len);
+}
+
+static int blake2s_hmac(const struct wg_hash_ops *h, void *ctx,
+			u8 *out, size_t out_space,
+			const u8 *key, size_t key_len,
+			const u8 *msg, size_t msg_len)
+{
+	if (out_space < h->digest_len)
+		return -EINVAL;
+	return wc_blake2s_hmac_prealloc((Blake2s *)ctx, out, h->digest_len,
+					msg, msg_len, key, key_len);
+}
+
+static int blake2s_mac(const struct wg_hash_ops *h, u8 *out, size_t out_len,
+		       const u8 *key, size_t key_len,
+		       const u8 *msg, size_t msg_len)
+{
+	if (out_len > h->mac_max_len)
+		return -EINVAL;
+	/* Keyed BLAKE2s of exactly out_len bytes, which for WireGuard is 16.
+	 * Not a truncated 32-byte digest: a keyed BLAKE2s-128 and the first 16
+	 * bytes of a keyed BLAKE2s-256 are different values, because the
+	 * output length is bound into the parameter block.
+	 */
+	return wc_blake2s_mac(out, out_len, key, key_len, msg, msg_len);
+}
+
+const struct wg_hash_ops wg_hash_blake2s = {
+	.digest_len = BLAKE2S_OUTBYTES,
+	.mac_max_len = BLAKE2S_OUTBYTES,
+	.hmac_ctx_size = WG_BLAKE2S_HMAC_CTX_SIZE,
+	/* Not in wolfCrypt's generic dispatch at all, which is the fact that
+	 * made a function table necessary.
+	 */
+	.wc_hash_type = WC_HASH_TYPE_NONE,
+	.hash2 = blake2s_hash2,
+	.hmac = blake2s_hmac,
+	.mac = blake2s_mac,
+};
+
+#endif /* WG_HAVE_STOCK_PRIMITIVES */
+
+#ifdef DEBUG
+#include "selftest/suite_ops.c"
+#endif

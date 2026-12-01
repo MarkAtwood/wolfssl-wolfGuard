@@ -1352,3 +1352,459 @@ out:
 }
 
 #endif /* !WC_DRBG_BANKREF */
+
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+
+/* ---- X25519 ------------------------------------------------------------- */
+
+/* Clamps a scalar per RFC 7748 section 5: low three bits clear, bit 255 clear,
+ * bit 254 set.
+ *
+ * Not optional. wc_curve25519_make_pub REFUSES an unclamped scalar, through
+ * curve25519_priv_clamp_check, before doing any arithmetic. Other
+ * implementations clamp silently inside the multiplication and so accept any 32
+ * bytes, and stock WireGuard clamps the key it stores, so without this
+ * wolfGuard would reject a private key every stock peer regards as valid.
+ * Clamping is idempotent, so doing it per use is the same scalar as clamping
+ * once at configuration.
+ *
+ * wc_curve25519_import_private_ex clamps on its own, so the shared secret path
+ * does not need this; it is here for the two paths that derive a public key.
+ */
+static void wc_curve25519_clamp(u8 out[CURVE25519_KEYSIZE], const u8 *private)
+{
+    memcpy(out, private, CURVE25519_KEYSIZE);
+    out[0] &= 248;
+    out[CURVE25519_KEYSIZE - 1] = (out[CURVE25519_KEYSIZE - 1] & 127) | 64;
+}
+
+int wc_curve25519_private_to_public_exim(const u8 *private,
+                                         const size_t private_len,
+                                         u8 *public, const size_t public_len)
+{
+    u8 clamped[CURVE25519_KEYSIZE];
+    int ret;
+
+    if ((private_len != CURVE25519_KEYSIZE) ||
+        (public_len < CURVE25519_KEYSIZE))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    wc_curve25519_clamp(clamped, private);
+    /* Raw bytes, little endian, which is what make_pub takes and what
+     * WireGuard uses. There is no _ex form of this one and none is needed.
+     */
+    ret = wc_curve25519_make_pub((int)CURVE25519_KEYSIZE, public,
+                                 (int)CURVE25519_KEYSIZE, clamped);
+    wc_ForceZero(clamped, sizeof(clamped));
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_curve25519_keypair_exim(u8 *private, const size_t private_len,
+                               u8 *public, const size_t public_len)
+{
+    int ret;
+
+    if ((private_len != CURVE25519_KEYSIZE) ||
+        (public_len < CURVE25519_KEYSIZE))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    /* The module's own DRBG, as everywhere else here: a validated module seeds
+     * itself and a key drawn from anything else would not be its key.
+     */
+    ret = wc_get_random_bytes(private, (unsigned int)CURVE25519_KEYSIZE);
+    if (ret != 0)
+        WC_DEBUG_PR_NEG_RET(ret);
+
+    /* Stored clamped, so the stored scalar is the scalar used, and so that a
+     * key read back out of the device is one every implementation accepts.
+     */
+    {
+        u8 clamped[CURVE25519_KEYSIZE];
+
+        wc_curve25519_clamp(clamped, private);
+        memcpy(private, clamped, CURVE25519_KEYSIZE);
+        wc_ForceZero(clamped, sizeof(clamped));
+    }
+
+    ret = wc_curve25519_private_to_public_exim(private, private_len,
+                                               public, public_len);
+    if (ret != 0)
+        wc_ForceZero(private, CURVE25519_KEYSIZE);
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_curve25519_shared_secret_exim(u8 *secret, size_t secret_len,
+                                     const u8 *private, size_t private_len,
+                                     const u8 *public, size_t public_len)
+{
+    curve25519_key *mine = NULL;
+    curve25519_key *theirs = NULL;
+    int mine_inited = 0, theirs_inited = 0;
+    word32 outlen;
+    int ret;
+
+    if ((private_len != CURVE25519_KEYSIZE) ||
+        (public_len != CURVE25519_KEYSIZE) ||
+        (secret_len < CURVE25519_KEYSIZE))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    /* Two keys, heap allocated: curve25519_key is small but two of them plus
+     * the rest of a receive path's frame is not worth the argument against
+     * -Wframe-larger-than=2048.
+     */
+    mine = (curve25519_key *)malloc(sizeof(*mine));
+    theirs = (curve25519_key *)malloc(sizeof(*theirs));
+    if ((! mine) || (! theirs)) {
+        ret = MEMORY_E;
+        goto out;
+    }
+    ret = wc_curve25519_init(mine);
+    if (ret != 0)
+        goto out;
+    mine_inited = 1;
+    ret = wc_curve25519_init(theirs);
+    if (ret != 0)
+        goto out;
+    theirs_inited = 1;
+
+    /* import_private_ex clamps the scalar itself, so no clamping here. */
+    ret = wc_curve25519_import_private_ex(private, (word32)private_len, mine,
+                                          EC25519_LITTLE_ENDIAN);
+    if (ret != 0)
+        goto out;
+    /* NOT wc_curve25519_check_public. It rejects low-order points that stock
+     * WireGuard accepts, and a peer stock would talk to must be a peer we talk
+     * to. The all-zero shared secret those points produce comes back below as
+     * an error rather than as zeros, which is the same refusal stock arrives at
+     * by a different route.
+     */
+    ret = wc_curve25519_import_public_ex(public, (word32)public_len, theirs,
+                                         EC25519_LITTLE_ENDIAN);
+    if (ret != 0)
+        goto out;
+
+    outlen = (word32)secret_len;
+    ret = wc_curve25519_shared_secret_ex(mine, theirs, secret, &outlen,
+                                         EC25519_LITTLE_ENDIAN);
+    if (ret != 0)
+        goto out;
+    if (outlen != CURVE25519_KEYSIZE) {
+        wc_ForceZero(secret, secret_len);
+        ret = BAD_FUNC_ARG;
+    }
+
+  out:
+
+    if (mine_inited)
+        wc_curve25519_free(mine);
+    if (theirs_inited)
+        wc_curve25519_free(theirs);
+    free(mine);
+    free(theirs);
+
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+/* ---- BLAKE2s ------------------------------------------------------------ */
+
+int wc_blake2s_hash2(byte *out, const size_t out_len,
+                     const byte *message1, const size_t message1_len,
+                     const byte *message2, const size_t message2_len)
+{
+    Blake2s b2s;
+    int ret;
+
+    if ((out_len == 0) || (out_len > BLAKE2S_OUTBYTES) ||
+        (message1_len > UINT_MAX) || (message2_len > UINT_MAX))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    ret = wc_InitBlake2s(&b2s, (word32)out_len);
+    if ((ret == 0) && message1_len)
+        ret = wc_Blake2sUpdate(&b2s, message1, (word32)message1_len);
+    if ((ret == 0) && message2 && message2_len)
+        ret = wc_Blake2sUpdate(&b2s, message2, (word32)message2_len);
+    if (ret == 0)
+        ret = wc_Blake2sFinal(&b2s, out, (word32)out_len);
+
+    wc_ForceZero(&b2s, sizeof(b2s));
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_blake2s_mac(byte *out, const size_t out_len,
+                   const byte *key, const size_t key_len,
+                   const byte *message, const size_t message_len)
+{
+    Blake2s b2s;
+    int ret;
+
+    /* The key bound is BLAKE2s's own, and both widths WireGuard uses are
+     * inside it: a 32-byte digest for mac1 and a 16-byte cookie for mac2.
+     */
+    if ((out_len == 0) || (out_len > BLAKE2S_OUTBYTES) ||
+        (key_len == 0) || (key_len > BLAKE2S_KEYBYTES) ||
+        (message_len > UINT_MAX))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    ret = wc_InitBlake2s_WithKey(&b2s, (word32)out_len, key, (word32)key_len);
+    if ((ret == 0) && message_len)
+        ret = wc_Blake2sUpdate(&b2s, message, (word32)message_len);
+    if (ret == 0)
+        ret = wc_Blake2sFinal(&b2s, out, (word32)out_len);
+
+    wc_ForceZero(&b2s, sizeof(b2s));
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_blake2s_hmac_prealloc(Blake2s *b2s, byte *out, const size_t out_len,
+                             const byte *message, const size_t message_len,
+                             const byte *key, const size_t key_len)
+{
+    int ret;
+
+    if ((! b2s) || (out_len == 0) || (out_len > BLAKE2S_OUTBYTES))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    /* Init takes the key and so does Final, because HMAC's outer pass needs it
+     * again; this is wolfSSL's shape, not a mistake in the call.
+     */
+    ret = wc_Blake2sHmacInit(b2s, key, key_len);
+    if ((ret == 0) && message_len)
+        ret = wc_Blake2sHmacUpdate(b2s, message, message_len);
+    if (ret == 0)
+        ret = wc_Blake2sHmacFinal(b2s, key, key_len, out, out_len);
+
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+/* ---- ChaCha20-Poly1305 -------------------------------------------------- */
+
+/* A zero-length field is not hypothetical: the handshake response's
+ * encrypted_nothing is a zero-length plaintext, and so is every keepalive.
+ * wolfCrypt rejects a NULL data pointer even at zero length, while a valid
+ * pointer with zero length succeeds, so a scratch byte stands in. The same
+ * omission in the Go binding was 6ytx.56, where it broke every keepalive.
+ */
+static byte wc_chachapoly_nothing;
+
+int wc_ChaChaPoly_oneshot_encrypt(byte *out, size_t out_space,
+                                  const byte *key,
+                                  const byte *in, size_t in_len,
+                                  const byte *ad, size_t ad_len)
+{
+    byte iv[CHACHA20_POLY1305_AEAD_IV_SIZE];
+    int ret;
+
+    if ((! out) || (! key) ||
+        (in_len > UINT_MAX) || (ad_len > UINT_MAX) ||
+        (out_space < in_len + CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    /* All zeros, which Noise_IK permits because each transcript key is used
+     * once and the key itself makes the { key, iv } tuple unique.
+     */
+    memset(iv, 0, sizeof(iv));
+
+    ret = wc_ChaCha20Poly1305_Encrypt(key, iv, ad, (word32)ad_len,
+                                      in_len ? in : &wc_chachapoly_nothing,
+                                      (word32)in_len, out, out + in_len);
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_ChaChaPoly_oneshot_decrypt(byte *out, size_t out_space,
+                                  const byte *key,
+                                  const byte *in, size_t in_len,
+                                  const byte *ad, size_t ad_len)
+{
+    byte iv[CHACHA20_POLY1305_AEAD_IV_SIZE];
+    size_t plain_len;
+    int ret;
+
+    if ((! key) || (! in) ||
+        (in_len < CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE) ||
+        (in_len > UINT_MAX) || (ad_len > UINT_MAX))
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    plain_len = in_len - CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE;
+    if (out_space < plain_len)
+        WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
+
+    memset(iv, 0, sizeof(iv));
+
+    /* out is NULL when the plaintext is empty and the caller wants only the
+     * authentication, which is what consuming a response's encrypted_nothing
+     * is.
+     */
+    ret = wc_ChaCha20Poly1305_Decrypt(key, iv, ad, (word32)ad_len,
+                                      in, (word32)plain_len,
+                                      in + plain_len,
+                                      (out && plain_len) ?
+                                          out : &wc_chachapoly_nothing);
+    WC_DEBUG_PR_NEG_RET(ret);
+}
+
+int wc_XChaChaPoly_oneshot_encrypt(byte *out, size_t out_space,
+                                   const byte *key,
+                                   const byte *nonce, size_t nonce_len,
+                                   const byte *in, size_t in_len,
+                                   const byte *ad, size_t ad_len)
+{
+    WC_DEBUG_PR_NEG_RET(wc_XChaCha20Poly1305_Encrypt(
+                            out, out_space,
+                            in_len ? in : &wc_chachapoly_nothing, in_len,
+                            ad, ad_len, nonce, nonce_len,
+                            key, CHACHA20_POLY1305_AEAD_KEYSIZE));
+}
+
+int wc_XChaChaPoly_oneshot_decrypt(byte *out, size_t out_space,
+                                   const byte *key,
+                                   const byte *nonce, size_t nonce_len,
+                                   const byte *in, size_t in_len,
+                                   const byte *ad, size_t ad_len)
+{
+    WC_DEBUG_PR_NEG_RET(wc_XChaCha20Poly1305_Decrypt(
+                            out, out_space, in, in_len,
+                            ad, ad_len, nonce, nonce_len,
+                            key, CHACHA20_POLY1305_AEAD_KEYSIZE));
+}
+
+/* The data plane. Structured exactly like wc_AesGcm_crypt_sg_inplace above,
+ * including Jason Donenfeld's conditionally-negative remaining length from
+ * chacha20poly1305_crypt_sg_inplace() in lib/crypto/chacha20poly1305.c, with
+ * one simplification: the tag always goes through a stack buffer and
+ * scatterwalk_map_and_copy rather than being finalized into the tail of the
+ * mapped segment when it happens to land there.
+ *
+ * ponytail: that costs one 16-byte copy per packet. The AES path takes the
+ * in-segment shortcut, and this one can too if profiling ever says the copy
+ * matters; wolfCrypt's Final produces the tag rather than verifying it, so the
+ * shortcut needs a compare afterwards either way and is not the same shape.
+ */
+static __always_inline bool wc_ChaChaPoly_crypt_sg_inplace(
+    struct scatterlist *src, const size_t src_len,
+    const u8 *ad, const size_t ad_len,
+    u64 nonce, const u8 *key, const size_t key_len, int isDecrypt)
+{
+    int ret = -1;
+    struct sg_mapping_iter miter;
+    int miter_needs_stop = 0;
+    unsigned int flags;
+    ssize_t sl;
+    ChaChaPoly_Aead *aead = NULL;
+    byte full_nonce[CHACHA20_POLY1305_AEAD_IV_SIZE];
+    byte tag[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE];
+
+    if (WARN_ON((src_len > UINT_MAX) ||
+                (ad_len > UINT_MAX) ||
+                (key_len != CHACHA20_POLY1305_AEAD_KEYSIZE)))
+    {
+        WC_DEBUG_PR_CODEPOINT();
+        return false;
+    }
+
+    aead = (ChaChaPoly_Aead *)XMALLOC(sizeof *aead, NULL,
+                                      DYNAMIC_TYPE_TMP_BUFFER);
+    if (! aead) {
+        WC_DEBUG_PR_CODEPOINT();
+        return false;
+    }
+
+    /* Four zero bytes then the counter little endian, which is stock
+     * WireGuard's data nonce and the same construction the AES path uses.
+     */
+    memset(full_nonce, 0, sizeof(full_nonce));
+#ifdef BIG_ENDIAN_ORDER
+    nonce = cpu_to_le64(nonce);
+#endif
+    memcpy(full_nonce + 4, (u8 *)&nonce, sizeof(nonce));
+
+    ret = wc_ChaCha20Poly1305_Init(aead, key, full_nonce, ! isDecrypt);
+    wc_ForceZero(full_nonce, sizeof full_nonce);
+    if (ret != 0) {
+        WC_DEBUG_PR_CODEPOINT();
+        goto out;
+    }
+
+    if (ad && ad_len) {
+        ret = wc_ChaCha20Poly1305_UpdateAad(aead, ad, (word32)ad_len);
+        if (ret != 0) {
+            WC_DEBUG_PR_CODEPOINT();
+            goto out;
+        }
+    }
+
+    flags = SG_MITER_TO_SG | SG_MITER_ATOMIC;
+    sg_miter_start(&miter, src, sg_nents(src), flags);
+    miter_needs_stop = 1;
+
+    for (sl = (ssize_t)src_len; sl > 0 && sg_miter_next(&miter);
+         sl -= miter.length) {
+        size_t length = min_t(size_t, sl, (ssize_t)miter.length);
+
+        ret = wc_ChaCha20Poly1305_UpdateData(aead, miter.addr, miter.addr,
+                                             (word32)length);
+        if (ret != 0) {
+            WC_DEBUG_PR_CODEPOINT();
+            goto out;
+        }
+    }
+
+    sg_miter_stop(&miter);
+    miter_needs_stop = 0;
+
+    ret = wc_ChaCha20Poly1305_Final(aead, tag);
+    if (ret != 0) {
+        WC_DEBUG_PR_CODEPOINT();
+        goto out;
+    }
+
+    if (isDecrypt) {
+        byte received[CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE];
+
+        scatterwalk_map_and_copy(received, src, src_len,
+                                 sizeof received, 0 /* isEncrypt */);
+        ret = wc_ChaCha20Poly1305_CheckTag(tag, received);
+        wc_ForceZero(received, sizeof received);
+    } else {
+        scatterwalk_map_and_copy(tag, src, src_len,
+                                 sizeof tag, 1 /* isEncrypt */);
+    }
+
+  out:
+
+    if (miter_needs_stop)
+        sg_miter_stop(&miter);
+    wc_ForceZero(tag, sizeof tag);
+    XFREE(aead, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+
+    WC_DEBUG_PR_IF_NEG(ret);
+
+    return ret == 0;
+}
+
+bool wc_ChaChaPoly_encrypt_sg_inplace(struct scatterlist *src, size_t src_len,
+                                      const u8 *ad, const size_t ad_len,
+                                      const u64 nonce,
+                                      const u8 *key, const size_t key_len)
+{
+    WC_DEBUG_PR_FALSE_RET(wc_ChaChaPoly_crypt_sg_inplace(src, src_len, ad,
+                                                         ad_len, nonce, key,
+                                                         key_len, 0));
+}
+
+bool wc_ChaChaPoly_decrypt_sg_inplace(struct scatterlist *src, size_t src_len,
+                                      const u8 *ad, const size_t ad_len,
+                                      const u64 nonce,
+                                      const u8 *key, const size_t key_len)
+{
+    /* src_len includes the tag, as it does for the AES counterpart, so the
+     * ciphertext is what remains after it.
+     */
+    if (src_len < CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE)
+        WC_DEBUG_PR_FALSE_RET(false);
+    WC_DEBUG_PR_FALSE_RET(wc_ChaChaPoly_crypt_sg_inplace(
+                              src,
+                              src_len - CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE,
+                              ad, ad_len, nonce, key, key_len, 1));
+}
+
+#endif /* WG_HAVE_STOCK_PRIMITIVES */

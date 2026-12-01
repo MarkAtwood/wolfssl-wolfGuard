@@ -36,6 +36,12 @@
 
 #include <linux/types.h>
 
+/* For WG_HAVE_STOCK_PRIMITIVES, which decides whether the stock tables below
+ * exist at all. Included here rather than relied on from a caller so this
+ * header is self-contained however it is reached.
+ */
+#include "wolfcrypt_glue.h"
+
 struct scatterlist;
 struct wg_suite;
 
@@ -217,6 +223,18 @@ extern const struct wg_cookie_aead_ops wg_cookie_aead_aes256gcm;
 extern const struct wg_hash_ops wg_hash_sha256;
 extern const struct wg_hash_ops wg_hash_sha384;
 
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+/* Stock WireGuard's primitives. Present only in a build whose wolfSSL carries
+ * all five of them, which a validated build does not: see
+ * WG_HAVE_STOCK_PRIMITIVES in wolfcrypt_glue.h. A suite naming these is
+ * therefore absent from a FIPS artifact rather than merely unused by it.
+ */
+extern const struct wg_dh_ops wg_dh_x25519;
+extern const struct wg_aead_ops wg_aead_chacha20poly1305;
+extern const struct wg_cookie_aead_ops wg_cookie_aead_xchacha20poly1305;
+extern const struct wg_hash_ops wg_hash_blake2s;
+#endif
+
 /* Does this suite's layout agree with the primitives it names?
  *
  * Returns 0, or -EINVAL after logging which quantity disagrees.
@@ -233,5 +251,13 @@ extern const struct wg_hash_ops wg_hash_sha384;
  * refuses to load rather than failing on a wire.
  */
 int wg_suite_ops_check(const struct wg_suite *s);
+
+#ifdef DEBUG
+/* The stock primitives against known answers from outside this module. Reports
+ * a pass it did not perform for no reason: a build without those primitives
+ * says it skipped them.
+ */
+bool wg_suite_ops_selftest(void);
+#endif
 
 #endif /* _WG_SUITE_OPS_H */

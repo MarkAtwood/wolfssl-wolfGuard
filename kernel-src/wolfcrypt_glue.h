@@ -380,4 +380,112 @@ static inline word32 wc_get_random_u32_below(u32 ceil) {
     }
 }
 
+/* ---- stock WireGuard's primitives ---------------------------------------
+ *
+ * X25519, ChaCha20-Poly1305, XChaCha20-Poly1305, BLAKE2s and HMAC-BLAKE2s:
+ * the five wolfCrypt can do that the deployed suites do not use. None of them
+ * is FIPS approved, so this whole block is conditional and a validated build
+ * simply does not contain it, which is the kernel's form of the build-time
+ * containment the Go tree spells -tags stockinterop and the Rust tree spells
+ * --features stock-interop.
+ *
+ * The configure line needs --enable-blake2s --enable-curve25519
+ * --enable-chacha --enable-poly1305 --enable-xchacha. None is on by default and
+ * --enable-wolfguard pulls in none of them, so an unflagged build lands here
+ * with WG_HAVE_STOCK_PRIMITIVES undefined and no stock suite to register.
+ */
+#if defined(HAVE_CURVE25519) && defined(HAVE_CHACHA) && \
+    defined(HAVE_POLY1305) && defined(HAVE_XCHACHA) && defined(HAVE_BLAKE2S)
+
+#define WG_HAVE_STOCK_PRIMITIVES 1
+
+#include <wolfssl/wolfcrypt/curve25519.h>
+#include <wolfssl/wolfcrypt/chacha20_poly1305.h>
+#include <wolfssl/wolfcrypt/blake2.h>
+
+/* X25519, with raw 32-byte little-endian keys, which is what WireGuard puts on
+ * the wire. EVERY call here passes EC25519_LITTLE_ENDIAN explicitly: the
+ * non-_ex wrappers default to big endian, and using them produces a shared
+ * secret that does not even agree with itself, because wc_curve25519_make_pub
+ * takes raw bytes and so is already right while the imports are not. That cost
+ * three defects in the Rust tree before it was understood.
+ */
+int wc_curve25519_keypair_exim(u8 *private, const size_t private_len,
+                               u8 *public, const size_t public_len);
+int wc_curve25519_private_to_public_exim(const u8 *private,
+                                         const size_t private_len,
+                                         u8 *public, const size_t public_len);
+int wc_curve25519_shared_secret_exim(u8 *secret, size_t secret_len,
+                                     const u8 *private, size_t private_len,
+                                     const u8 *public, size_t public_len);
+
+/* BLAKE2s-256, two inputs, which is every hashing shape the transcript needs.
+ */
+int wc_blake2s_hash2(byte *out, const size_t out_len,
+                     const byte *message1, const size_t message1_len,
+                     const byte *message2, const size_t message2_len);
+
+/* Keyed BLAKE2s of a chosen output width, which is what mac1 and mac2 are:
+ * keyed BLAKE2s-128, a 16-byte output, NOT a truncated 32-byte digest and NOT
+ * an HMAC. The key is 1 to 32 bytes; mac1's is a 32-byte digest and mac2's is
+ * the 16-byte cookie, and both have to work.
+ */
+int wc_blake2s_mac(byte *out, const size_t out_len,
+                   const byte *key, const size_t key_len,
+                   const byte *message, const size_t message_len);
+
+/* HMAC-BLAKE2s, the key derivation's PRF, into a caller-provided context so
+ * one allocation serves a whole derivation. Distinct from wc_blake2s_mac: same
+ * hash, different construction, and interchanging them computes a perfectly
+ * correct MAC that no peer agrees with.
+ */
+int wc_blake2s_hmac_prealloc(Blake2s *b2s, byte *out, const size_t out_len,
+                             const byte *message, const size_t message_len,
+                             const byte *key, const size_t key_len);
+/* The context the above needs, for callers that size an allocation. */
+#define WG_BLAKE2S_HMAC_CTX_SIZE (sizeof(Blake2s))
+
+/* ChaCha20-Poly1305 with the tag appended to the ciphertext, under an all-zero
+ * nonce, for the handshake transcript's fields.
+ */
+int wc_ChaChaPoly_oneshot_encrypt(byte *out, size_t out_space,
+                                  const byte *key,
+                                  const byte *in, size_t in_len,
+                                  const byte *ad, size_t ad_len);
+int wc_ChaChaPoly_oneshot_decrypt(byte *out, size_t out_space,
+                                  const byte *key,
+                                  const byte *in, size_t in_len,
+                                  const byte *ad, size_t ad_len);
+
+/* The data plane, in place over a scatterlist, nonce from a 64-bit counter,
+ * exactly as the AES-GCM pair above: four zero bytes then the counter little
+ * endian. Decrypt is called with src_len INCLUDING the tag, as its AES
+ * counterpart is.
+ */
+bool wc_ChaChaPoly_encrypt_sg_inplace(struct scatterlist *src, size_t src_len,
+                                      const u8 *ad, const size_t ad_len,
+                                      const u64 nonce,
+                                      const u8 *key, const size_t key_len);
+bool wc_ChaChaPoly_decrypt_sg_inplace(struct scatterlist *src, size_t src_len,
+                                      const u8 *ad, const size_t ad_len,
+                                      const u64 nonce,
+                                      const u8 *key, const size_t key_len);
+
+/* XChaCha20-Poly1305, for the cookie reply and nothing else. Its 24-byte nonce
+ * is why stock can use a random nonce there at all: the cookie key never
+ * changes, so a counter would repeat across reboots.
+ */
+int wc_XChaChaPoly_oneshot_encrypt(byte *out, size_t out_space,
+                                   const byte *key,
+                                   const byte *nonce, size_t nonce_len,
+                                   const byte *in, size_t in_len,
+                                   const byte *ad, size_t ad_len);
+int wc_XChaChaPoly_oneshot_decrypt(byte *out, size_t out_space,
+                                   const byte *key,
+                                   const byte *nonce, size_t nonce_len,
+                                   const byte *in, size_t in_len,
+                                   const byte *ad, size_t ad_len);
+
+#endif /* the stock primitives are all available */
+
 #endif /* WOLFCRYPTO_SHIM_H */
