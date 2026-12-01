@@ -1437,10 +1437,8 @@ int wc_curve25519_shared_secret_exim(u8 *secret, size_t secret_len,
                                      const u8 *private, size_t private_len,
                                      const u8 *public, size_t public_len)
 {
-    curve25519_key *mine = NULL;
-    curve25519_key *theirs = NULL;
-    int mine_inited = 0, theirs_inited = 0;
-    word32 outlen;
+    static const u8 null_point[CURVE25519_KEYSIZE];
+    u8 clamped[CURVE25519_KEYSIZE];
     int ret;
 
     if ((private_len != CURVE25519_KEYSIZE) ||
@@ -1448,61 +1446,51 @@ int wc_curve25519_shared_secret_exim(u8 *secret, size_t secret_len,
         (secret_len < CURVE25519_KEYSIZE))
         WC_DEBUG_PR_NEG_RET(BAD_FUNC_ARG);
 
-    /* Two keys, heap allocated: curve25519_key is small but two of them plus
-     * the rest of a receive path's frame is not worth the argument against
-     * -Wframe-larger-than=2048.
-     */
-    mine = (curve25519_key *)malloc(sizeof(*mine));
-    theirs = (curve25519_key *)malloc(sizeof(*theirs));
-    if ((! mine) || (! theirs)) {
-        ret = MEMORY_E;
-        goto out;
-    }
-    ret = wc_curve25519_init(mine);
-    if (ret != 0)
-        goto out;
-    mine_inited = 1;
-    ret = wc_curve25519_init(theirs);
-    if (ret != 0)
-        goto out;
-    theirs_inited = 1;
+    wc_curve25519_clamp(clamped, private);
 
-    /* import_private_ex clamps the scalar itself, so no clamping here. */
-    ret = wc_curve25519_import_private_ex(private, (word32)private_len, mine,
-                                          EC25519_LITTLE_ENDIAN);
-    if (ret != 0)
-        goto out;
-    /* NOT wc_curve25519_check_public. It rejects low-order points that stock
-     * WireGuard accepts, and a peer stock would talk to must be a peer we talk
-     * to. The all-zero shared secret those points produce comes back below as
-     * an error rather than as zeros, which is the same refusal stock arrives at
-     * by a different route.
+    /* wc_curve25519_generic, NOT the curve25519_key path of
+     * wc_curve25519_shared_secret_ex.
+     *
+     * Two reasons, and the first is that the key path does not work here.
+     * Measured on the rig: with identical inputs, a 32-byte output buffer, both
+     * keys imported successfully and privSet and pubSet both 1,
+     * wc_curve25519_shared_secret_ex returns BAD_FUNC_ARG while this call
+     * returns 0 and the right answer. Every precondition its own sanity check
+     * names is met. See WOLFGUARD-AGILITY-5boz.
+     *
+     * The second reason is that it would be the better call anyway: raw
+     * little-endian bytes, which is the convention wc_curve25519_make_pub
+     * already uses and which the known-answer test proves correct for the
+     * public keys, so the whole endianness question that cost three defects in
+     * the Rust tree does not arise. No key structs and no heap either.
+     *
+     * It clamp-CHECKS rather than clamping, which is why the clamp above is
+     * not optional.
      */
-    ret = wc_curve25519_import_public_ex(public, (word32)public_len, theirs,
-                                         EC25519_LITTLE_ENDIAN);
+    ret = wc_curve25519_generic((int)CURVE25519_KEYSIZE, secret,
+                                (int)CURVE25519_KEYSIZE, clamped,
+                                (int)CURVE25519_KEYSIZE, public);
+    wc_ForceZero(clamped, sizeof(clamped));
     if (ret != 0)
-        goto out;
+        WC_DEBUG_PR_NEG_RET(ret);
 
-    outlen = (word32)secret_len;
-    ret = wc_curve25519_shared_secret_ex(mine, theirs, secret, &outlen,
-                                         EC25519_LITTLE_ENDIAN);
-    if (ret != 0)
-        goto out;
-    if (outlen != CURVE25519_KEYSIZE) {
+    /* An all-zero shared secret must be REFUSED, which is the one thing
+     * wc_curve25519_shared_secret_ex does that wc_curve25519_generic does not.
+     * A low-order peer point produces it, and stock WireGuard refuses the same
+     * case: its curve25519() returns crypto_memneq(result, null_point, 32).
+     * Constant time, through the same comparison the rest of this file uses,
+     * because the refusal must not depend on how much of the secret was zero.
+     *
+     * This is also why wc_curve25519_check_public is deliberately NOT called on
+     * the peer key: it rejects low-order points outright, which stock accepts,
+     * and the refusal belongs here where stock puts it.
+     */
+    if (!ConstantCompare(secret, null_point, CURVE25519_KEYSIZE)) {
         wc_ForceZero(secret, secret_len);
-        ret = BAD_FUNC_ARG;
+        WC_DEBUG_PR_NEG_RET(ECC_OUT_OF_RANGE_E);
     }
 
-  out:
-
-    if (mine_inited)
-        wc_curve25519_free(mine);
-    if (theirs_inited)
-        wc_curve25519_free(theirs);
-    free(mine);
-    free(theirs);
-
-    WC_DEBUG_PR_NEG_RET(ret);
+    return 0;
 }
 
 /* ---- BLAKE2s ------------------------------------------------------------ */

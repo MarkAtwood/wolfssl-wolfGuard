@@ -74,6 +74,38 @@ bool __init wg_noise_selftest(void)
 		0x36, 0x7d, 0x6d, 0x6c, 0x9d, 0xa4, 0x6b, 0x84,
 		0xb1, 0xba, 0xe0, 0x2e, 0x73, 0xb5, 0x15, 0xbb,
 	};
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+	/* STOCK WIREGUARD'S transcript root, which is the most load-bearing
+	 * pair of values in the whole stock suite: get them wrong and the
+	 * module builds, loads, reports no error, and simply cannot talk to
+	 * anything.
+	 *
+	 *   ChainKey = BLAKE2s-256("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s")
+	 *   Hash     = BLAKE2s-256(ChainKey || "WireGuard v1 zx2c4 Jason@zx2c4.com")
+	 *
+	 * Confirmed three ways, none of them this module. Python hashlib
+	 * computes these bytes; the authoritative in-tree module at
+	 * wireguard-linux-compat/src/noise.c:34 builds them with exactly that
+	 * construction, over arrays sized to strlen with no NUL; and the Go
+	 * tree's initialstate tests already assert the same two values and pass
+	 * against real stock peers on a rig.
+	 *
+	 * So this also checks the identifier string, which is the one piece of
+	 * the stock suite that is a quotation rather than a computation.
+	 */
+	static const u8 stock_ck[BLAKE2S_OUTBYTES] __initconst = {
+		0x60, 0xe2, 0x6d, 0xae, 0xf3, 0x27, 0xef, 0xc0,
+		0x2e, 0xc3, 0x35, 0xe2, 0xa0, 0x25, 0xd2, 0xd0,
+		0x16, 0xeb, 0x42, 0x06, 0xf8, 0x72, 0x77, 0xf5,
+		0x2d, 0x38, 0xd1, 0x98, 0x8b, 0x78, 0xcd, 0x36,
+	};
+	static const u8 stock_hash[BLAKE2S_OUTBYTES] __initconst = {
+		0x22, 0x11, 0xb3, 0x61, 0x08, 0x1a, 0xc5, 0x66,
+		0x69, 0x12, 0x43, 0xdb, 0x45, 0x8a, 0xd5, 0x32,
+		0x2d, 0x9c, 0x6c, 0x66, 0x22, 0x93, 0xe8, 0xb7,
+		0x0e, 0xe1, 0x9c, 0x65, 0xba, 0x07, 0x9e, 0xf3,
+	};
+#endif
 	const struct noise_suite_transcript *t;
 	struct noise_suite_transcript scratch;
 	/* Legacy with one field changed, which is how this test asks its
@@ -112,6 +144,25 @@ bool __init wg_noise_selftest(void)
 		T(memcmp(t->chaining_key, legacy_ck, NOISE_HASH_LEN) != 0,
 		  "the SHA-384 and legacy suites share a chaining key prefix");
 	}
+
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+	t = wg_noise_transcript_of(WG_SUITE_STOCK);
+	T(t != NULL, "the stock suite has no precomputed transcript");
+	if (t) {
+		T(!memcmp(t->chaining_key, stock_ck, BLAKE2S_OUTBYTES),
+		  "the stock chaining key does not match BLAKE2s(name): either "
+		  "the hash is wrong or the suite name is not stock's");
+		T(!memcmp(t->hash, stock_hash, BLAKE2S_OUTBYTES),
+		  "the stock hash does not match BLAKE2s(ChainKey || identifier): "
+		  "the identifier is probably not stock's");
+		/* And it must not share a root with either of ours, which is
+		 * what keeps a peer speaking the wrong protocol from getting
+		 * further than it should.
+		 */
+		T(memcmp(t->chaining_key, legacy_ck, NOISE_HASH_LEN) != 0,
+		  "the stock and legacy suites share a chaining key");
+	}
+#endif
 
 	T(wg_noise_transcript_of(WG_SUITE_NONE) == NULL,
 	  "WG_SUITE_NONE resolved to a transcript");
