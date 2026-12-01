@@ -219,7 +219,7 @@ static int wg_receive_handshake_packet(struct wg_device *wg,
 		if (unlikely(!wg_wire_view_cookie(&cookie, suite->layout,
 						  skb->data, skb->len)))
 			return -EBADMSG;
-		return wg_cookie_message_consume(&cookie, suite->layout, wg);
+		return wg_cookie_message_consume(&cookie, suite, wg);
 	}
 
 	under_load = skb_queue_len(&wg->incoming_handshakes) >=
@@ -405,10 +405,9 @@ static bool decrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	if (skb_to_sgvec(skb, sg, 0, skb->len) <= 0)
 		return false;
 
-	if (! wc_AesGcm_decrypt_sg_inplace(sg, skb->len, NULL, 0,
-					   PACKET_CB(skb)->nonce,
-					   keypair->receiving.key,
-					   sizeof(keypair->receiving.key)))
+	if (! keypair->suite->aead->open_sg(sg, skb->len, NULL, 0,
+					    PACKET_CB(skb)->nonce,
+					    keypair->receiving.key))
 		return false;
 
 	/* Another ugly situation of pushing and pulling the header so as to

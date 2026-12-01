@@ -32,6 +32,12 @@ struct noise_symmetric_key {
 
 struct noise_keypair {
 	struct index_hashtable_entry entry;
+	/* The suite these keys were derived under, and so the AEAD the data
+	 * plane must use. Taken from the handshake at session start: a keypair
+	 * outlives its handshake, and a device can accept several suites, so
+	 * looking it up later would be looking up an answer this already knows.
+	 */
+	const struct wg_suite *suite;
 	struct noise_symmetric_key sending;
 	atomic64_t sending_counter;
 	struct noise_symmetric_key receiving;
@@ -132,6 +138,7 @@ void wg_noise_expire_current_peer_keypairs(struct wg_peer *peer);
 
 void wg_noise_set_static_identity_private_key(
 	struct noise_static_identity *static_identity,
+	const struct wg_dh_ops *dh,
 	const u8 private_key[NOISE_PRIVATE_KEY_LEN]);
 /* The starting state of a handshake transcript, precomputed per suite:
  *   ChainKey = H(suite name)

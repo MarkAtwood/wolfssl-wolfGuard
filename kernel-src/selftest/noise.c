@@ -76,6 +76,12 @@ bool __init wg_noise_selftest(void)
 	};
 	const struct noise_suite_transcript *t;
 	struct noise_suite_transcript scratch;
+	/* Legacy with one field changed, which is how this test asks its
+	 * question now that a transcript is computed from a suite rather than
+	 * from a layout and a loose string: same hash, same identifier,
+	 * different name.
+	 */
+	struct wg_suite compressed_suite;
 	bool success = true;
 
 #define T(cond, fmt, ...) do {                                         \
@@ -113,8 +119,9 @@ bool __init wg_noise_selftest(void)
 	  "an unregistered suite id resolved to a transcript");
 
 	/* A different name must give a different root, and the right one. */
-	if (precompute_transcript(wg_suite_legacy.layout, compressed_name,
-				  &scratch) == 0) {
+	compressed_suite = wg_suite_legacy;
+	compressed_suite.name = compressed_name;
+	if (precompute_transcript(&compressed_suite, &scratch) == 0) {
 		T(!memcmp(scratch.chaining_key, compressed_ck, NOISE_HASH_LEN),
 		  "the compressed-suite chaining key is wrong");
 		T(!memcmp(scratch.hash, compressed_hash, NOISE_HASH_LEN),
@@ -183,8 +190,10 @@ bool __init wg_noise_selftest(void)
 		0x1e, 0x98, 0x13, 0xf4, 0x5e, 0xe2, 0x91, 0xba, 0xa5, 0x63
 	};
 
-		const struct wg_wire_layout *l384 = wg_suite_sha384.layout;
-		const struct wg_wire_layout *l256 = &wg_wire_compiled_layout;
+		const struct wg_suite *s384 = &wg_suite_sha384;
+		const struct wg_suite *s256 = &wg_suite_legacy;
+		const struct wg_wire_layout *l384 = s384->layout;
+		const struct wg_wire_layout *l256 = s256->layout;
 		u8 ck[WG_MAX_HASH_LEN], temp[WG_MAX_HASH_LEN];
 		u8 key[NOISE_SYMMETRIC_KEY_LEN];
 		u8 psk[NOISE_SYMMETRIC_KEY_LEN];
@@ -198,7 +207,7 @@ bool __init wg_noise_selftest(void)
 		for (i = 0; i < l384->hash_len; ++i)
 			seed[i] = (u8)(i + 1);
 		memcpy(ck, seed, l384->hash_len);
-		T(kdf(l384, ck, temp, key, psk, l384->hash_len, l384->hash_len,
+		T(kdf(s384, ck, temp, key, psk, l384->hash_len, l384->hash_len,
 		      sizeof(key), sizeof(psk), ck) == 0,
 		  "the SHA-384 three-output kdf failed outright");
 		T(!memcmp(ck, sha384_kdf_ck, l384->hash_len),
@@ -214,7 +223,7 @@ bool __init wg_noise_selftest(void)
 		for (i = 0; i < l256->hash_len; ++i)
 			seed[i] = (u8)(i + 1);
 		memcpy(ck, seed, l256->hash_len);
-		T(kdf(l256, ck, temp, key, psk, l256->hash_len, l256->hash_len,
+		T(kdf(s256, ck, temp, key, psk, l256->hash_len, l256->hash_len,
 		      sizeof(key), sizeof(psk), ck) == 0,
 		  "the SHA-256 three-output kdf failed outright");
 		T(!memcmp(ck, sha256_kdf_ck, l256->hash_len),

@@ -316,9 +316,12 @@ static bool encrypt_packet(struct sk_buff *skb, struct noise_keypair *keypair)
 	if (skb_to_sgvec(skb, sg, sizeof(struct message_data),
 			 noise_encrypted_len(plaintext_len)) <= 0)
 		return false;
-	return wc_AesGcm_encrypt_sg_inplace(sg, plaintext_len, NULL, 0,
-					    PACKET_CB(skb)->nonce,
-					    keypair->sending.key, sizeof(keypair->sending.key));
+	/* The keypair's own suite, not the device's: these keys were derived
+	 * under that suite and its AEAD is the one that can use them.
+	 */
+	return keypair->suite->aead->seal_sg(sg, plaintext_len, NULL, 0,
+					     PACKET_CB(skb)->nonce,
+					     keypair->sending.key);
 }
 
 void wg_packet_send_keepalive(struct wg_peer *peer)

@@ -27,15 +27,13 @@
  * <- e, ee, se, psk, {}
  */
 
-static const u8 identifier_name[] = "WolfGuard v1 info@wolfssl.com";
-
-
 /* One starting transcript per suite this module knows, rather than one pair of
  * globals derived from a compiled-in name. Written once at module init and
  * read on every handshake, hence __ro_after_init.
  *
- * The identifier is still module wide. Per-device and per-peer identifiers are
- * what the Go tree gained in 6ytx.21 and are not this change.
+ * The identifier is the suite's, which is what lets one build speak both our
+ * protocol and someone else's. A PER-DEVICE or per-peer identifier, which the
+ * Go tree gained in 6ytx.21, is still not here and is not this change.
  */
 static struct {
 	u8 id;
@@ -45,34 +43,29 @@ static unsigned int n_suite_transcripts __ro_after_init;
 
 static atomic64_t keypair_counter = ATOMIC64_INIT(0);
 
-/* ChainKey = H(name), then Hash = H(ChainKey || identifier). wc_Sha256Final
- * resets the context, which is why one context serves both digests.
+/* ChainKey = H(name), then Hash = H(ChainKey || identifier).
+ *
+ * Both strings belong to the suite. The name is what a named suite puts on the
+ * wire and what a peer's name resolves against, and the identifier is the
+ * protocol's: a suite that exists to speak stock WireGuard has to hash stock's
+ * identifier or it derives a different root and authenticates nothing.
  */
-static int __init precompute_transcript(const struct wg_wire_layout *l,
-					const char *name,
+static int __init precompute_transcript(const struct wg_suite *s,
 					struct noise_suite_transcript *out)
 {
-	const enum wc_HashType type = (enum wc_HashType)l->hash_type;
-	wc_HashAlg sha;
+	const struct wg_hash_ops *h = s->hash;
 	int ret;
 
-	ret = wc_HashInit(&sha, type);
-	if (ret != 0) {
-		pr_err("ERROR: precompute_transcript() wc_HashInit() failed with code %d.\n", ret);
-		return -EINVAL;
-	}
-
-	ret = wc_HashUpdate(&sha, type, (const u8 *)name, (word32)strlen(name));
+	ret = h->hash2(h, out->chaining_key, (const u8 *)s->name,
+		       strlen(s->name), NULL, 0);
 	if (ret == 0)
-		ret = wc_HashFinal(&sha, type, out->chaining_key);
-	if (ret == 0)
-		ret = wc_HashUpdate(&sha, type, out->chaining_key, l->hash_len);
-	if (ret == 0)
-		ret = wc_HashUpdate(&sha, type, identifier_name, (word32)strlen(identifier_name));
-	if (ret == 0)
-		ret = wc_HashFinal(&sha, type, out->hash);
-
-	(void)wc_HashFree(&sha, type);
+		ret = h->hash2(h, out->hash, out->chaining_key,
+			       s->layout->hash_len,
+			       (const u8 *)s->identifier,
+			       strlen(s->identifier));
+	if (ret != 0)
+		pr_err("ERROR: precompute_transcript(%s) failed with code %d.\n",
+		       s->name, ret);
 	return ret;
 }
 
@@ -94,8 +87,11 @@ __must_check int __init wg_noise_init(void)
 	for (i = 0; i < wg_known_suites_n && i < WG_MAX_SUITES; ++i) {
 		const struct wg_suite *suite = wg_known_suites[i];
 
-		ret = precompute_transcript(suite->layout, suite->name,
-					    &suite_transcripts[i].t);
+		ret = wg_suite_ops_check(suite);
+		if (ret != 0)
+			break;
+
+		ret = precompute_transcript(suite, &suite_transcripts[i].t);
 		if (ret != 0)
 			break;
 		suite_transcripts[i].id = suite->id;
@@ -122,13 +118,13 @@ void wg_noise_precompute_static_static(struct wg_peer *peer)
 	 * capacity, since zeroing the whole array is what is wanted.
 	 */
 	if (!peer->handshake.static_identity->has_identity ||
-	    (wc_ecc_shared_secret_exim(peer->handshake.precomputed_static_static,
-				       peer->handshake.suite->layout->private_key_len,
-				       peer->handshake.static_identity->static_private,
-				       peer->handshake.suite->layout->private_key_len,
-				       peer->handshake.remote_static,
-				       peer->handshake.suite->layout->public_key_len,
-				       NOISE_CURVE_ID) != 0))
+	    (peer->handshake.suite->dh->shared(
+		     peer->handshake.precomputed_static_static,
+		     peer->handshake.suite->dh->shared_secret_len,
+		     peer->handshake.static_identity->static_private,
+		     peer->handshake.suite->layout->private_key_len,
+		     peer->handshake.remote_static,
+		     peer->handshake.suite->layout->public_key_len) != 0))
 	{
 		memzero_explicit(peer->handshake.precomputed_static_static,
 		       sizeof(peer->handshake.precomputed_static_static));
@@ -384,15 +380,20 @@ bool wg_noise_received_with_keypair(struct noise_keypairs *keypairs,
 }
 
 /* Must hold static_identity->lock */
+/* The curve is a parameter because a private key alone does not say which
+ * exchange it belongs to: both curves served here take 32 bytes. The caller
+ * passes the exchange its device's accept set is on, and a device with no
+ * suites has none and so cannot hold an identity.
+ */
 void wg_noise_set_static_identity_private_key(
 	struct noise_static_identity *static_identity,
+	const struct wg_dh_ops *dh,
 	const u8 private_key[NOISE_PRIVATE_KEY_LEN])
 {
-	if (wc_ecc_private_to_public_exim(private_key, NOISE_PRIVATE_KEY_LEN,
-					  static_identity->static_public,
-					  sizeof(static_identity->static_public),
-					  NOISE_CURVE_ID, WG_PUBLIC_KEY_COMPRESSED)
-	    == 0)
+	if (dh &&
+	    dh->derive_public(private_key, dh->private_key_len,
+			      static_identity->static_public,
+			      sizeof(static_identity->static_public)) == 0)
 	{
 		memcpy(static_identity->static_private, private_key,
 		       NOISE_PRIVATE_KEY_LEN);
@@ -406,18 +407,26 @@ void wg_noise_set_static_identity_private_key(
  *  - https://eprint.iacr.org/2010/264.pdf
  *  - https://tools.ietf.org/html/rfc5869
  */
-static int __must_check kdf(const struct wg_wire_layout *l,
+static int __must_check kdf(const struct wg_suite *s,
 		u8 *first_dst, u8 *second_dst, u8 *third_dst, const u8 *data,
 		size_t first_len, size_t second_len, size_t third_len,
 		size_t data_len, const u8 *chaining_key)
 {
+	const struct wg_wire_layout *l = s->layout;
+	const struct wg_hash_ops *h = s->hash;
 	/* Sized by the maximum over suites, used to this suite's hash length.
 	 * The +1 is HKDF's counter byte appended after the digest.
 	 */
 	u8 output[WG_MAX_HASH_LEN + 1];
 	u8 secret[WG_MAX_HASH_LEN];
 	const size_t hlen = l->hash_len;
-	struct Hmac *wc_hmac;
+	/* The PRF's context, allocated once for the whole derivation and reused
+	 * by each expansion. It cannot go on the stack: struct Hmac is 832
+	 * bytes with SHA-3 enabled and Kbuild sets -Wframe-larger-than=2048.
+	 * The size is the suite's because a BLAKE2s PRF needs a different
+	 * context from an HMAC one.
+	 */
+	void *ctx = NULL;
 	int ret;
 
 	WARN_ON(IS_ENABLED(DEBUG) &&
@@ -428,16 +437,15 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 		  (!first_len || !first_dst)) ||
 		 ((third_len || third_dst) && (!second_len || !second_dst))));
 
-	wc_hmac = (struct Hmac *)malloc(sizeof(*wc_hmac));
-	if (! wc_hmac) {
+	ctx = malloc(h->hmac_ctx_size);
+	if (! ctx) {
 		ret = -ENOMEM;
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
 	}
 
 	/* Extract entropy from data into secret */
-	ret = wc_hmac_oneshot_prealloc(wc_hmac, l->hash_type, secret, hlen, data,
-			      data_len, chaining_key, hlen);
+	ret = h->hmac(h, ctx, secret, hlen, chaining_key, hlen, data, data_len);
 	if (ret != 0)
 		goto out;
 
@@ -447,8 +455,7 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	/* Expand first key: key = secret, data = 0x1 */
 	output[0] = 1;
 
-	ret = wc_hmac_oneshot_prealloc(wc_hmac, l->hash_type, output, hlen, output,
-			      1, secret, hlen);
+	ret = h->hmac(h, ctx, output, hlen, secret, hlen, output, 1);
 	if (ret != 0) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
@@ -462,8 +469,7 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	/* Expand second key: key = secret, data = first-key || 0x2 */
 	output[hlen] = 2;
 
-	ret = wc_hmac_oneshot_prealloc(wc_hmac, l->hash_type, output, hlen, output,
-			      hlen + 1, secret, hlen);
+	ret = h->hmac(h, ctx, output, hlen, secret, hlen, output, hlen + 1);
 	if (ret != 0) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
@@ -479,10 +485,10 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	 * This step was written against SHA-256 and stayed that way when the
 	 * hash became a suite property: the algorithm was the literal WC_SHA256
 	 * and all three lengths were WC_SHA256_DIGEST_SIZE, while the two
-	 * expansions above already took l->hash_type and hlen. Under SHA-384 it
-	 * therefore appended the counter byte at offset 32 instead of 48, hashed
-	 * 33 bytes of a 48-byte T(2), and keyed with 32 bytes of a 48-byte
-	 * secret.
+	 * expansions above already took the suite's hash and hlen. Under
+	 * SHA-384 it therefore appended the counter byte at offset 32 instead
+	 * of 48, hashed 33 bytes of a 48-byte T(2), and keyed with 32 bytes of
+	 * a 48-byte secret.
 	 *
 	 * The only caller that asks for a third output is mix_psk, and psk2 is
 	 * mixed in the RESPONSE, so an initiation agreed and the response did
@@ -493,8 +499,7 @@ static int __must_check kdf(const struct wg_wire_layout *l,
 	 */
 	output[hlen] = 3;
 
-	ret = wc_hmac_oneshot_prealloc(wc_hmac, l->hash_type, output, hlen, output,
-				       hlen + 1, secret, hlen);
+	ret = h->hmac(h, ctx, output, hlen, secret, hlen, output, hlen + 1);
 
 	if (ret != 0)
 		goto out;
@@ -509,19 +514,21 @@ out:
 	memzero_explicit(secret, sizeof(secret));
 	memzero_explicit(output, sizeof(output));
 
-	if (wc_hmac)
-		free(wc_hmac);
+	if (ctx) {
+		memzero_explicit(ctx, h->hmac_ctx_size);
+		free(ctx);
+	}
 
 	WC_DEBUG_PR_NEG_RET(ret);
 }
 
-static int __must_check derive_keys(const struct wg_wire_layout *l,
+static int __must_check derive_keys(const struct wg_suite *s,
 			struct noise_symmetric_key *first_dst,
 			struct noise_symmetric_key *second_dst,
 			const u8 *chaining_key)
 {
 	u64 birthdate = ktime_get_coarse_boottime_ns();
-	int ret = kdf(l, first_dst->key, second_dst->key, NULL, NULL,
+	int ret = kdf(s, first_dst->key, second_dst->key, NULL, NULL,
 	    NOISE_SYMMETRIC_KEY_LEN, NOISE_SYMMETRIC_KEY_LEN, 0, 0,
 	    chaining_key);
 	if (ret)
@@ -531,39 +538,47 @@ static int __must_check derive_keys(const struct wg_wire_layout *l,
 	return 0;
 }
 
-static bool __must_check mix_dh(const struct wg_wire_layout *l,
+static bool __must_check mix_dh(const struct wg_suite *s,
 				u8 *chaining_key,
 				u8 key[NOISE_SYMMETRIC_KEY_LEN],
 				const u8 *private,
 				const u8 *public)
 {
-	u8 dh_calculation[NOISE_PRIVATE_KEY_LEN];
+	const struct wg_wire_layout *l = s->layout;
+	/* Sized by the maximum and used to the exchange's own secret length,
+	 * which is the substitution 6ytx.25 is about. The peer key's length is
+	 * the suite's too: it was NOISE_PUBLIC_KEY_LEN, which is 65, and an
+	 * X25519 peer key is 32.
+	 */
+	u8 dh_calculation[WG_MAX_PRIVATE_KEY_LEN];
 	bool ret;
 
-	if (wc_ecc_shared_secret_exim(dh_calculation, sizeof(dh_calculation),
-				      private, NOISE_PRIVATE_KEY_LEN,
-				      public, NOISE_PUBLIC_KEY_LEN,
-				      NOISE_CURVE_ID) != 0)
+	if (s->dh->shared(dh_calculation, s->dh->shared_secret_len,
+			  private, l->private_key_len,
+			  public, l->public_key_len) != 0)
 		WC_DEBUG_PR_FALSE_RET(false);
-	if (kdf(l, chaining_key, key, NULL, dh_calculation, l->hash_len,
-		NOISE_SYMMETRIC_KEY_LEN, 0, l->private_key_len, chaining_key) == 0)
+	if (kdf(s, chaining_key, key, NULL, dh_calculation, l->hash_len,
+		NOISE_SYMMETRIC_KEY_LEN, 0, s->dh->shared_secret_len,
+		chaining_key) == 0)
 		ret = true;
 	else
 		ret = false;
-	memzero_explicit(dh_calculation, NOISE_PRIVATE_KEY_LEN);
+	memzero_explicit(dh_calculation, sizeof(dh_calculation));
 	WC_DEBUG_PR_FALSE_RET(ret);
 }
 
-static bool __must_check mix_precomputed_dh(const struct wg_wire_layout *l,
+static bool __must_check mix_precomputed_dh(const struct wg_suite *s,
 					    u8 *chaining_key,
 					    u8 key[NOISE_SYMMETRIC_KEY_LEN],
-					    const u8 precomputed[NOISE_PRIVATE_KEY_LEN])
+					    const u8 *precomputed)
 {
-	static const u8 zero_point[NOISE_PRIVATE_KEY_LEN];
-	if (unlikely(!ConstantCompare(precomputed, zero_point, NOISE_PRIVATE_KEY_LEN)))
+	static const u8 zero_point[WG_MAX_PRIVATE_KEY_LEN];
+	const size_t secret_len = s->dh->shared_secret_len;
+
+	if (unlikely(!ConstantCompare(precomputed, zero_point, secret_len)))
 		WC_DEBUG_PR_FALSE_RET(false);
-	if (kdf(l, chaining_key, key, NULL, precomputed, l->hash_len,
-		NOISE_SYMMETRIC_KEY_LEN, 0, l->private_key_len,
+	if (kdf(s, chaining_key, key, NULL, precomputed, s->layout->hash_len,
+		NOISE_SYMMETRIC_KEY_LEN, 0, secret_len,
 		chaining_key) != 0)
 	{
 		WC_DEBUG_PR_FALSE_RET(false);
@@ -571,41 +586,30 @@ static bool __must_check mix_precomputed_dh(const struct wg_wire_layout *l,
 	return true;
 }
 
-static int __must_check mix_hash(const struct wg_wire_layout *l,
+static int __must_check mix_hash(const struct wg_suite *s,
 				u8 *hash, const u8 *src, size_t src_len)
 {
-	wc_HashAlg sha;
-	int ret;
-
-	ret = wc_HashInit(&sha, (enum wc_HashType)l->hash_type);
-	if (ret != 0)
-	    WC_DEBUG_PR_NEG_RET(ret);
-
-	ret = wc_HashUpdate(&sha, (enum wc_HashType)l->hash_type, hash, l->hash_len);
-
-	if (ret == 0)
-		ret = wc_HashUpdate(&sha, (enum wc_HashType)l->hash_type, src, src_len);
-
-	if (ret == 0)
-		ret = wc_HashFinal(&sha, (enum wc_HashType)l->hash_type, hash);
-
-	(void)wc_HashFree(&sha, (enum wc_HashType)l->hash_type);
-
-	WC_DEBUG_PR_NEG_RET(ret);
+	/* hash is both the first input and the output, which the hash ops
+	 * explicitly permit: the state has consumed it before the digest is
+	 * written.
+	 */
+	WC_DEBUG_PR_NEG_RET(s->hash->hash2(s->hash, hash, hash,
+					   s->layout->hash_len, src, src_len));
 }
 
-static int __must_check mix_psk(const struct wg_wire_layout *l,
+static int __must_check mix_psk(const struct wg_suite *s,
 		    u8 *chaining_key, u8 *hash,
 		    u8 key[NOISE_SYMMETRIC_KEY_LEN],
 		    const u8 psk[NOISE_SYMMETRIC_KEY_LEN])
 {
+	const size_t hlen = s->layout->hash_len;
 	u8 temp_hash[WG_MAX_HASH_LEN];
 	int ret;
 
-	ret = kdf(l, chaining_key, temp_hash, key, psk, l->hash_len, l->hash_len,
+	ret = kdf(s, chaining_key, temp_hash, key, psk, hlen, hlen,
 		  NOISE_SYMMETRIC_KEY_LEN, NOISE_SYMMETRIC_KEY_LEN, chaining_key);
 	if (ret == 0)
-		ret = mix_hash(l, hash, temp_hash, l->hash_len);
+		ret = mix_hash(s, hash, temp_hash, hlen);
 	memzero_explicit(temp_hash, sizeof(temp_hash));
 	WC_DEBUG_PR_NEG_RET(ret);
 }
@@ -628,58 +632,61 @@ static int __must_check handshake_init(const struct wg_suite *suite,
 
 	memcpy(hash, t->hash, l->hash_len);
 	memcpy(chaining_key, t->chaining_key, l->hash_len);
-	WC_DEBUG_PR_NEG_RET(mix_hash(l, hash, remote_static,
-				     suite->layout->public_key_len));
+	WC_DEBUG_PR_NEG_RET(mix_hash(suite, hash, remote_static,
+				     l->public_key_len));
 }
 
-static int __must_check message_encrypt(const struct wg_wire_layout *l,
+static int __must_check message_encrypt(const struct wg_suite *s,
 			    u8 *dst_ciphertext, size_t dst_ciphertext_space, const u8 *src_plaintext,
 			    size_t src_len, u8 key[NOISE_SYMMETRIC_KEY_LEN],
 			    u8 *hash)
 {
 	/* For Noise_IK, an all-zeros IV is used, and the key itself guarantees
-	 * uniqueness of the { key, iv } tuple, via wc_ecc_make_keypair_exim(),
-	 * mix_dh(l, ), mix_precomputed_dh(l, ), and mix_psk(l, ).
+	 * uniqueness of the { key, iv } tuple, via the ephemeral keypair,
+	 * mix_dh(), mix_precomputed_dh(), and mix_psk().
 	 */
-	int ret = wc_AesGcm_oneshot_encrypt(dst_ciphertext, dst_ciphertext_space, key, NOISE_SYMMETRIC_KEY_LEN, src_plaintext, src_len,
-					    NULL /* iv */, 0,
-					    hash, l->hash_len, NOISE_AUTHTAG_LEN);
+	int ret = s->aead->seal(dst_ciphertext, dst_ciphertext_space, key,
+				src_plaintext, src_len,
+				hash, s->layout->hash_len);
 	if (ret == 0)
-		ret = mix_hash(l, hash, dst_ciphertext, noise_encrypted_len(src_len));
+		ret = mix_hash(s, hash, dst_ciphertext,
+			       src_len + s->aead->tag_len);
 
 	WC_DEBUG_PR_NEG_RET(ret);
 }
 
-static bool __must_check message_decrypt(const struct wg_wire_layout *l,
+static bool __must_check message_decrypt(const struct wg_suite *s,
 			    u8 *dst_plaintext, size_t dst_plaintext_space, const u8 *src_ciphertext,
 			    size_t src_len, u8 key[NOISE_SYMMETRIC_KEY_LEN],
 			    u8 *hash)
 {
-	int ret = wc_AesGcm_oneshot_decrypt(dst_plaintext, dst_plaintext_space, key, NOISE_SYMMETRIC_KEY_LEN, src_ciphertext, src_len,
-					    NULL /* iv */, 0,
-					    hash, l->hash_len, NOISE_AUTHTAG_LEN);
+	int ret = s->aead->open(dst_plaintext, dst_plaintext_space, key,
+				src_ciphertext, src_len,
+				hash, s->layout->hash_len);
 	if (ret != 0)
 		WC_DEBUG_PR_FALSE_RET(false);
-	ret = mix_hash(l, hash, src_ciphertext, src_len);
+	ret = mix_hash(s, hash, src_ciphertext, src_len);
 	if (ret != 0)
 		WC_DEBUG_PR_FALSE_RET(false);
 	return true;
 }
 
-static int __must_check message_ephemeral(const struct wg_wire_layout *l,
+static int __must_check message_ephemeral(const struct wg_suite *s,
 			      u8 *ephemeral_dst,
 			      const u8 *ephemeral_src,
 			      u8 *chaining_key,
 			      u8 *hash)
 {
+	const size_t pub_len = s->layout->public_key_len;
 	int ret;
+
 	if (ephemeral_dst != ephemeral_src)
-		memcpy(ephemeral_dst, ephemeral_src, NOISE_PUBLIC_KEY_LEN);
-	ret = mix_hash(l, hash, ephemeral_src, NOISE_PUBLIC_KEY_LEN);
+		memcpy(ephemeral_dst, ephemeral_src, pub_len);
+	ret = mix_hash(s, hash, ephemeral_src, pub_len);
 	if (ret)
 		WC_DEBUG_PR_NEG_RET(ret);
-	ret = kdf(l, chaining_key, NULL, NULL, ephemeral_src, l->hash_len, 0, 0,
-	    l->public_key_len, chaining_key);
+	ret = kdf(s, chaining_key, NULL, NULL, ephemeral_src,
+		  s->layout->hash_len, 0, 0, pub_len, chaining_key);
 	WC_DEBUG_PR_NEG_RET(ret);
 }
 
@@ -737,37 +744,37 @@ wg_noise_handshake_create_initiation(u8 *dst, size_t dst_len,
 		goto out;
 
 	/* e */
-	if (wc_ecc_make_keypair_exim(handshake->ephemeral_private,
-				     handshake->suite->layout->private_key_len,
-				     v.unencrypted_ephemeral, l->public_key_len,
-				     NOISE_CURVE_ID, WG_PUBLIC_KEY_COMPRESSED) != 0)
+	if (suite->dh->keypair(handshake->ephemeral_private,
+			       l->private_key_len,
+			       v.unencrypted_ephemeral,
+			       l->public_key_len) != 0)
 		goto out;
 
-	if (message_ephemeral(l, v.unencrypted_ephemeral,
+	if (message_ephemeral(suite, v.unencrypted_ephemeral,
 			      v.unencrypted_ephemeral, handshake->chaining_key,
 			      handshake->hash) != 0)
 		goto out;
 
 	/* es */
-	if (!mix_dh(l, handshake->chaining_key, key, handshake->ephemeral_private,
+	if (!mix_dh(suite, handshake->chaining_key, key, handshake->ephemeral_private,
 		    handshake->remote_static))
 		goto out;
 
 	/* s */
-	if (message_encrypt(l, v.encrypted_static,
+	if (message_encrypt(suite, v.encrypted_static,
 			    wg_wire_encrypted(l, l->public_key_len),
 			    handshake->static_identity->static_public,
 			    NOISE_PUBLIC_KEY_LEN, key, handshake->hash) != 0)
 		goto out;
 
 	/* ss */
-	if (!mix_precomputed_dh(l, handshake->chaining_key, key,
+	if (!mix_precomputed_dh(suite, handshake->chaining_key, key,
 				handshake->precomputed_static_static))
 		goto out;
 
 	/* {t} */
 	tai64n_now(timestamp);
-	if (message_encrypt(l, v.encrypted_timestamp,
+	if (message_encrypt(suite, v.encrypted_timestamp,
 			    wg_wire_encrypted(l, WG_WIRE_TIMESTAMP_LEN), timestamp,
 			    NOISE_TIMESTAMP_LEN, key, handshake->hash) != 0)
 		goto out;
@@ -813,17 +820,17 @@ wg_noise_handshake_consume_initiation(const struct wg_initiation_view *src,
 		goto out;
 
 	/* e */
-	if (message_ephemeral(l, e, src->unencrypted_ephemeral, chaining_key, hash) != 0)
+	if (message_ephemeral(suite, e, src->unencrypted_ephemeral, chaining_key, hash) != 0)
 		goto out;
 
 	/* es */
-	if (!mix_dh(l, chaining_key, key, wg->static_identity.static_private, e)) {
+	if (!mix_dh(suite, chaining_key, key, wg->static_identity.static_private, e)) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
 	}
 
 	/* s */
-	if (!message_decrypt(l, s, sizeof(s), src->encrypted_static,
+	if (!message_decrypt(suite, s, sizeof(s), src->encrypted_static,
 			     wg_wire_encrypted(l, l->public_key_len), key, hash)) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
@@ -838,14 +845,14 @@ wg_noise_handshake_consume_initiation(const struct wg_initiation_view *src,
 	handshake = &peer->handshake;
 
 	/* ss */
-	if (!mix_precomputed_dh(l, chaining_key, key,
+	if (!mix_precomputed_dh(suite, chaining_key, key,
 				handshake->precomputed_static_static)) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
 	}
 
 	/* {t} */
-	if (!message_decrypt(l, t, sizeof(t), src->encrypted_timestamp,
+	if (!message_decrypt(suite, t, sizeof(t), src->encrypted_timestamp,
 			     wg_wire_encrypted(l, WG_WIRE_TIMESTAMP_LEN), key, hash)) {
 		WC_DEBUG_PR_CODEPOINT();
 		goto out;
@@ -929,34 +936,34 @@ bool wg_noise_handshake_create_response(u8 *dst, size_t dst_len,
 	wg_wire_set_index(v.receiver_index, handshake->remote_index);
 
 	/* e */
-	if (wc_ecc_make_keypair_exim(handshake->ephemeral_private,
-				     handshake->suite->layout->private_key_len,
-				     v.unencrypted_ephemeral, l->public_key_len,
-				     NOISE_CURVE_ID, WG_PUBLIC_KEY_COMPRESSED) != 0)
+	if (suite->dh->keypair(handshake->ephemeral_private,
+			       l->private_key_len,
+			       v.unencrypted_ephemeral,
+			       l->public_key_len) != 0)
 		goto out;
 
-	if (message_ephemeral(l, v.unencrypted_ephemeral,
+	if (message_ephemeral(suite, v.unencrypted_ephemeral,
 			      v.unencrypted_ephemeral, handshake->chaining_key,
 			      handshake->hash) != 0)
 		goto out;
 
 	/* ee */
-	if (!mix_dh(l, handshake->chaining_key, NULL, handshake->ephemeral_private,
+	if (!mix_dh(suite, handshake->chaining_key, NULL, handshake->ephemeral_private,
 		    handshake->remote_ephemeral))
 		goto out;
 
 	/* se */
-	if (!mix_dh(l, handshake->chaining_key, NULL, handshake->ephemeral_private,
+	if (!mix_dh(suite, handshake->chaining_key, NULL, handshake->ephemeral_private,
 		    handshake->remote_static))
 		goto out;
 
 	/* psk */
-	if (mix_psk(l, handshake->chaining_key, handshake->hash, key,
+	if (mix_psk(suite, handshake->chaining_key, handshake->hash, key,
 		    handshake->preshared_key) != 0)
 		goto out;
 
 	/* {} */
-	if (message_encrypt(l, v.encrypted_nothing, wg_wire_encrypted(l, 0),
+	if (message_encrypt(suite, v.encrypted_nothing, wg_wire_encrypted(l, 0),
 			    NULL, 0, key, handshake->hash) != 0)
 		goto out;
 
@@ -1015,23 +1022,23 @@ wg_noise_handshake_consume_response(const struct wg_response_view *src,
 		goto fail;
 
 	/* e */
-	if (message_ephemeral(l, e, src->unencrypted_ephemeral, chaining_key, hash) != 0)
+	if (message_ephemeral(suite, e, src->unencrypted_ephemeral, chaining_key, hash) != 0)
 		goto fail;
 
 	/* ee */
-	if (!mix_dh(l, chaining_key, NULL, ephemeral_private, e))
+	if (!mix_dh(suite, chaining_key, NULL, ephemeral_private, e))
 		goto fail;
 
 	/* se */
-	if (!mix_dh(l, chaining_key, NULL, wg->static_identity.static_private, e))
+	if (!mix_dh(suite, chaining_key, NULL, wg->static_identity.static_private, e))
 		goto fail;
 
 	/* psk */
-	if (mix_psk(l, chaining_key, hash, key, preshared_key) != 0)
+	if (mix_psk(suite, chaining_key, hash, key, preshared_key) != 0)
 		goto fail;
 
 	/* {} */
-	if (!message_decrypt(l, NULL, 0, src->encrypted_nothing,
+	if (!message_decrypt(suite, NULL, 0, src->encrypted_nothing,
 			     wg_wire_encrypted(l, 0), key, hash))
 		goto fail;
 
@@ -1068,10 +1075,6 @@ out:
 bool wg_noise_handshake_begin_session(struct noise_handshake *handshake,
 				      struct noise_keypairs *keypairs)
 {
-	/* The handshake records its suite (6ytx.25), which is where the hash
-	 * length and algorithm for the key derivation come from.
-	 */
-	const struct wg_wire_layout *l = handshake->suite->layout;
 	struct noise_keypair *new_keypair = NULL;
 	bool ret = false;
 
@@ -1083,20 +1086,25 @@ bool wg_noise_handshake_begin_session(struct noise_handshake *handshake,
 	new_keypair = keypair_create(handshake->entry.peer);
 	if (!new_keypair)
 		goto out;
-	/* The handshake records its suite (6ytx.25), which is where the hash
-	 * length and algorithm for the key derivation below come from.
+	/* The keypair takes the handshake's suite, which is where the key
+	 * derivation below gets its hash and where the DATA PLANE gets its
+	 * AEAD. A keypair outlives the handshake that made it, and the packets
+	 * it protects have to be sealed with the suite those keys were derived
+	 * under, so the suite travels with the keys rather than being looked up
+	 * again from a device that may by then accept several.
 	 */
+	new_keypair->suite = handshake->suite;
 	new_keypair->i_am_the_initiator = handshake->state ==
 					  HANDSHAKE_CONSUMED_RESPONSE;
 	new_keypair->remote_index = handshake->remote_index;
 
 	if (new_keypair->i_am_the_initiator) {
-		if (derive_keys(l, &new_keypair->sending, &new_keypair->receiving,
+		if (derive_keys(handshake->suite, &new_keypair->sending, &new_keypair->receiving,
 				handshake->chaining_key) != 0)
 			goto out;
 	}
 	else {
-		if (derive_keys(l, &new_keypair->receiving, &new_keypair->sending,
+		if (derive_keys(handshake->suite, &new_keypair->receiving, &new_keypair->sending,
 				handshake->chaining_key) != 0)
 			goto out;
 	}

@@ -49,6 +49,7 @@
 
 #include "messages.h"
 #include "wire_name.h"
+#include "suite_ops.h"
 
 /* The lengths a suite contributes to the wire format. Everything else about a
  * message is fixed: the 4-byte header, the index fields, and the timestamp
@@ -58,13 +59,12 @@ struct wg_wire_layout {
 	u16 public_key_len;   /* ephemeral, and the plaintext of encrypted_static */
 	u16 private_key_len;  /* not wire-facing; sizes handshake state */
 	u16 hash_len;         /* transcript hash and chaining key; not wire-facing */
-	/* The hash ALGORITHM, as a wolfCrypt enum wc_HashType. Strictly this is
-	 * not a length and so not a wire layout, but the layout is what gets
-	 * threaded to every site that needs it, and splitting the two would
-	 * mean passing both everywhere for no gain. The same value serves
-	 * hashing and HMAC, since wc_hmac_oneshot takes a wc_HashType.
+	/* The hash ALGORITHM used to live here, as a wolfCrypt wc_HashType, and
+	 * is now a function table on the suite. An enum reaches every algorithm
+	 * wolfCrypt dispatches generically and no others, which excludes
+	 * BLAKE2s; see suite_ops.h. What remains here is lengths, which is what
+	 * a wire layout should have been all along.
 	 */
-	int hash_type;
 	u16 authtag_len;      /* AEAD tag on each encrypted field */
 	u16 mac_len;          /* mac1 and mac2, each */
 	u16 cookie_len;       /* the cookie value inside a cookie reply */
@@ -241,6 +241,26 @@ struct wg_suite {
 	u8 id;
 	const char *name;
 	const struct wg_wire_layout *layout;
+
+	/* The protocol identifier hashed into the transcript root, after the
+	 * suite's own name: Hash = H(ChainKey || identifier). It belongs to the
+	 * suite rather than to the module because a suite that exists to speak
+	 * someone else's protocol has to use their string. Stock WireGuard's is
+	 * "WireGuard v1 zx2c4 Jason@zx2c4.com" and ours is
+	 * "WolfGuard v1 info@wolfssl.com", and a handshake under the wrong one
+	 * derives a different root and fails to authenticate, which is the
+	 * intended outcome for every suite but theirs.
+	 */
+	const char *identifier;
+
+	/* The primitives. Separately pointed at rather than inlined so there is
+	 * one definition of each algorithm however many suites name it, and
+	 * checked against the layout at module init by wg_suite_ops_check.
+	 */
+	const struct wg_dh_ops *dh;
+	const struct wg_aead_ops *aead;
+	const struct wg_cookie_aead_ops *cookie_aead;
+	const struct wg_hash_ops *hash;
 };
 
 enum wg_suite_ids {
@@ -295,6 +315,14 @@ int wg_suite_index_add(struct wg_suite_index *ix, const struct wg_suite *s);
  * at all? Both are deployed and frozen, which is what keeps the set closed.
  */
 bool wg_suite_is_frozen_nameless(const struct wg_suite *s);
+
+/* The key exchange a device's accept set is on, or NULL if the set is empty.
+ *
+ * wg_suite_index_add refuses a suite whose exchange differs from the set's, so
+ * this is well defined: a device has one static key pair and every suite it
+ * serves is on that key's curve.
+ */
+const struct wg_dh_ops *wg_suite_index_dh(const struct wg_suite_index *ix);
 
 /* Split a received initiation into the message its suite framed and the name
  * appended after it. False if there is no well-formed tail.

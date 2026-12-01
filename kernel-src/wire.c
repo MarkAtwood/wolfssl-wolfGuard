@@ -65,7 +65,6 @@ const struct wg_wire_layout wg_wire_compiled_layout = {
 	.public_key_len = NOISE_PUBLIC_KEY_LEN,
 	.private_key_len = NOISE_PRIVATE_KEY_LEN,
 	.hash_len = NOISE_HASH_LEN,
-	.hash_type = WC_SHA256,
 	.authtag_len = NOISE_AUTHTAG_LEN,
 	.mac_len = COOKIE_LEN,
 	.cookie_len = COOKIE_LEN,
@@ -156,10 +155,21 @@ bool wg_wire_view_cookie(struct wg_cookie_view *v,
 	return true;
 }
 
+/* Our protocol identifier, hashed into every transcript root after the suite's
+ * own name. One string for both suites because both are ours; a suite that
+ * speaks someone else's protocol carries theirs instead.
+ */
+static const char wolfguard_identifier[] = "WolfGuard v1 info@wolfssl.com";
+
 const struct wg_suite wg_suite_legacy = {
 	.id = WG_SUITE_LEGACY,
 	.name = "Noise_IKpsk2_SECP256R1_AesGcm_SHA256",
 	.layout = &wg_wire_compiled_layout,
+	.identifier = wolfguard_identifier,
+	.dh = &wg_dh_p256,
+	.aead = &wg_aead_aes256gcm,
+	.cookie_aead = &wg_cookie_aead_aes256gcm,
+	.hash = &wg_hash_sha256,
 };
 
 /* SHA-384 with the same P-256 key encoding and AES-GCM. Only the hash changes,
@@ -179,7 +189,6 @@ static const struct wg_wire_layout sha384_layout = {
 	.public_key_len = NOISE_PUBLIC_KEY_LEN,
 	.private_key_len = NOISE_PRIVATE_KEY_LEN,
 	.hash_len = WC_SHA384_DIGEST_SIZE,
-	.hash_type = WC_SHA384,
 	.authtag_len = NOISE_AUTHTAG_LEN,
 	.mac_len = WC_SHA384_DIGEST_SIZE,
 	.cookie_len = WC_SHA384_DIGEST_SIZE,
@@ -190,6 +199,11 @@ const struct wg_suite wg_suite_sha384 = {
 	.id = WG_SUITE_SHA384,
 	.name = ":P-256:HKDF-SHA-384:AEAD_AES_256_GCM",
 	.layout = &sha384_layout,
+	.identifier = wolfguard_identifier,
+	.dh = &wg_dh_p256,
+	.aead = &wg_aead_aes256gcm,
+	.cookie_aead = &wg_cookie_aead_aes256gcm,
+	.hash = &wg_hash_sha384,
 };
 
 const struct wg_suite *const wg_known_suites[] = {
@@ -227,6 +241,21 @@ int wg_suite_index_add(struct wg_suite_index *ix, const struct wg_suite *s)
 
 		if (unlikely(other->id == s->id))
 			return -EEXIST;
+
+		/* ONE CURVE PER DEVICE. All three of Noise_IKpsk2's DH
+		 * operations involve the static key, so a suite on another
+		 * curve cannot be served by a device holding this one: there is
+		 * no key for it to answer with. The accept set is therefore
+		 * closed under the key exchange, and a device that should speak
+		 * another curve is a device given another static key, which is
+		 * an out-of-band operation and not a suite that can be added
+		 * here. See DESIGN-2026-runtime-multisuite.md.
+		 */
+		if (unlikely(other->dh != s->dh)) {
+			pr_err("wolfguard: refusing suite %s: its key exchange is not the one %s uses, and a device has one static key pair\n",
+			       s->name, other->name);
+			return -EINVAL;
+		}
 
 		/* Two nameless suites of equal initiation length cannot be told
 		 * apart, because length is all the nameless path has.
@@ -295,6 +324,17 @@ static const char *const frozen_nameless_names[] = {
 	"Noise_IKpsk2_SECP256R1_AesGcm_SHA256",  /* wolfGuard FIPS */
 	"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", /* stock WireGuard */
 };
+
+/* The key exchange this device's accept set is on, or NULL for an empty set.
+ *
+ * Every suite in the set shares one, enforced by wg_suite_index_add, so the
+ * first one answers for all of them. A device with no suites cannot hold an
+ * identity, since there is no curve to derive a public key under.
+ */
+const struct wg_dh_ops *wg_suite_index_dh(const struct wg_suite_index *ix)
+{
+	return ix->n ? ix->suites[0]->dh : NULL;
+}
 
 bool wg_suite_is_frozen_nameless(const struct wg_suite *s)
 {

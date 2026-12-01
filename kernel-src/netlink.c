@@ -731,10 +731,11 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		/* We remove before setting, to prevent race, which means doing
 		 * two genpub ops.
 		 */
-		if (wc_ecc_private_to_public_exim(private_key, NOISE_PRIVATE_KEY_LEN,
-						  public_key, sizeof(public_key),
-						  NOISE_CURVE_ID,
-						  WG_PUBLIC_KEY_COMPRESSED) == 0)
+		const struct wg_dh_ops *dh = wg_suite_index_dh(&wg->suites);
+
+		if (dh &&
+		    dh->derive_public(private_key, dh->private_key_len,
+				      public_key, sizeof(public_key)) == 0)
 		{
 			peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable,
 							  public_key);
@@ -745,7 +746,7 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 		}
 
 		down_write(&wg->static_identity.lock);
-		wg_noise_set_static_identity_private_key(&wg->static_identity,
+		wg_noise_set_static_identity_private_key(&wg->static_identity, dh,
 							 private_key);
 		list_for_each_entry_safe(peer, temp, &wg->peer_list,
 					 peer_list) {
@@ -808,11 +809,17 @@ static int wg_nl_generate_privkey(struct sk_buff *skb, struct genl_info *info)
 	if (! reply)
 		goto out;
 
-	ret = wc_ecc_make_keypair_exim(private, NOISE_PRIVATE_KEY_LEN,
-				       public, NOISE_PUBLIC_KEY_LEN,
-				       WG_CURVE_ID, WG_PUBLIC_KEY_COMPRESSED);
+	/* No device, so no accept set and no curve to ask: this command answers
+	 * for the module rather than for an interface, and names the deployed
+	 * exchange explicitly. Letting the caller choose is
+	 * WOLFGUARD-AGILITY-6ytx.49.7, which is what an X25519 device needs,
+	 * and the hardcoding is named here rather than hidden in a wc_ call so
+	 * that the one place it has to change is visible.
+	 */
+	ret = wg_dh_p256.keypair(private, NOISE_PRIVATE_KEY_LEN,
+				 public, NOISE_PUBLIC_KEY_LEN);
 	if (ret) {
-		pr_err("wc_ecc_make_keypair_exim() failed with code %d\n", ret);
+		pr_err("wolfguard: generating a key pair failed with code %d\n", ret);
 		ret = -ENOKEY;
 		goto out;
 	}
@@ -893,12 +900,14 @@ static int wg_nl_derive_pubkey(struct sk_buff *skb, struct genl_info *info)
 	if (! reply)
 		goto out;
 
-	ret = wc_ecc_private_to_public_exim(private, NOISE_PRIVATE_KEY_LEN,
-					    public, NOISE_PUBLIC_KEY_LEN,
-					    WG_CURVE_ID, WG_PUBLIC_KEY_COMPRESSED);
+	/* As above: the deployed exchange, named, until 6ytx.49.7 lets the
+	 * caller say which curve its private key is on.
+	 */
+	ret = wg_dh_p256.derive_public(private, NOISE_PRIVATE_KEY_LEN,
+				       public, NOISE_PUBLIC_KEY_LEN);
 
 	if (ret) {
-		pr_err("wc_ecc_private_to_public_exim() failed with code %d\n", ret);
+		pr_err("wolfguard: deriving a public key failed with code %d\n", ret);
 		ret = -ENOKEY;
 		goto out;
 	}
