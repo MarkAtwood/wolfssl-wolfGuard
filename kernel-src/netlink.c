@@ -686,6 +686,28 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 					goto out;
 			}
 		}
+		/* A device's KEY EXCHANGE cannot change under an identity it
+		 * already holds. All three of Noise_IKpsk2's DH operations
+		 * involve the static key, so the stored public key was derived
+		 * under the old curve and means nothing under the new one;
+		 * accepting this would leave a device whose public key is a
+		 * 65-byte P-256 point while its suite says 32 bytes of X25519.
+		 *
+		 * Refused rather than rederived, because rederiving silently
+		 * changes the device's identity, which is what every peer
+		 * addresses it by. A device that should speak another curve is
+		 * configured with the accept set first and the private key
+		 * after, in that order, which is the same ordering the Rust
+		 * device's local_suite key requires and for the same reason.
+		 */
+		if (wg->static_identity.has_identity &&
+		    wg_suite_index_dh(&next) != wg_suite_index_dh(&wg->suites)) {
+			pr_err("wolfguard: refusing an accept set on a different key exchange while %s holds an identity; set the suites before the private key\n",
+			       wg->dev->name);
+			ret = -EBUSY;
+			goto out;
+		}
+
 		wg->suites = next;
 		/* The cookie keys are digests under each accepted suite's hash,
 		 * so they have to be rederived for the new set.

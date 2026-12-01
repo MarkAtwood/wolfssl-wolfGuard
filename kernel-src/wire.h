@@ -267,10 +267,17 @@ enum wg_suite_ids {
 	WG_SUITE_NONE = 0,
 	WG_SUITE_LEGACY = 1,
 	WG_SUITE_SHA384 = 2,
+	WG_SUITE_STOCK = 3,
 };
 
 extern const struct wg_suite wg_suite_legacy;
 extern const struct wg_suite wg_suite_sha384;
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+/* Stock WireGuard. Absent from a build whose wolfSSL lacks its primitives,
+ * which is how a validated build declines to contain it.
+ */
+extern const struct wg_suite wg_suite_stock;
+#endif
 
 /* Every suite this module knows how to speak, as opposed to the per-device
  * accept set below, which is the subset a given device will answer for.

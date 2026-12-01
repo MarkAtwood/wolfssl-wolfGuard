@@ -103,6 +103,13 @@ bool __init wg_wire_selftest(void)
 			.id = 42,
 			.name = ":P-256:HKDF-SHA-256:AEAD_AES_256_GCM",
 			.layout = &wg_wire_compiled_layout,
+			/* The same exchange as the suites it joins. The index
+			 * refuses a set that mixes two, so without this the
+			 * refusal would come from the curve and the length
+			 * collision these cases exist to test would never be
+			 * reached.
+			 */
+			.dh = &wg_dh_p256,
 		};
 		/* A second NAMELESS suite of the legacy suite's lengths. The
 		 * nameless path has only length to go on, so this must be
@@ -114,6 +121,7 @@ bool __init wg_wire_selftest(void)
 			.id = 43,
 			.name = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s",
 			.layout = &wg_wire_compiled_layout,
+			.dh = &wg_dh_p256,
 		};
 		/* Nameless and not one of the two frozen constructions, so
 		 * nothing on the wire would identify it.
@@ -122,6 +130,7 @@ bool __init wg_wire_selftest(void)
 			.id = 44,
 			.name = "Noise_IKpsk2_Invented_AesGcm_SHA256",
 			.layout = &wg_wire_compiled_layout,
+			.dh = &wg_dh_p256,
 		};
 		const struct wg_suite *sha384 = &wg_suite_sha384;
 		size_t body_len, name_len, framed;
@@ -213,6 +222,71 @@ bool __init wg_wire_selftest(void)
 		  "a second nameless suite of the same initiation length was accepted");
 		T(wg_suite_index_add(&ix, &invented_nameless) == -EINVAL,
 		  "a nameless suite outside the two frozen constructions was accepted");
+
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+		/* ONE CURVE PER DEVICE. Stock is on X25519 and everything in
+		 * this index is on P-256, so it must be refused: all three DH
+		 * operations involve the static key, and a device holds one.
+		 * This is the check that makes the design's single boundary of
+		 * agility enforceable rather than merely documented.
+		 */
+		T(wg_suite_index_add(&ix, &wg_suite_stock) == -EINVAL,
+		  "an X25519 suite joined a P-256 accept set");
+
+		/* And on its own it is served, with the lengths that were
+		 * measured on the wire rather than derived here.
+		 */
+		{
+			struct wg_suite_index sx;
+
+			wg_suite_index_init(&sx);
+			T(wg_suite_index_add(&sx, &wg_suite_stock) == 0,
+			  "the stock suite was refused on its own");
+			T(wg_wire_initiation_size(wg_suite_stock.layout) == 148,
+			  "a stock initiation is %zu bytes, want 148",
+			  wg_wire_initiation_size(wg_suite_stock.layout));
+			T(wg_wire_response_size(wg_suite_stock.layout) == 92,
+			  "a stock response is %zu bytes, want 92",
+			  wg_wire_response_size(wg_suite_stock.layout));
+			T(wg_wire_cookie_size(wg_suite_stock.layout) == 64,
+			  "a stock cookie reply is %zu bytes, want 64",
+			  wg_wire_cookie_size(wg_suite_stock.layout));
+			/* Nameless, so it resolves by length, and its name must
+			 * NOT also resolve through the named path.
+			 */
+			T(wg_suite_nameless_for_length(&sx, 148) ==
+				  &wg_suite_stock,
+			  "a 148-byte initiation did not resolve to stock");
+			T(wg_suite_by_wire_name(&sx,
+						(const u8 *)wg_suite_stock.name,
+						strlen(wg_suite_stock.name)) ==
+				  NULL,
+			  "the stock suite resolved through the named path");
+			/* A P-256 suite cannot join a stock set either, which
+			 * is the same rule read from the other side.
+			 */
+			T(wg_suite_index_add(&sx, &wg_suite_legacy) == -EINVAL,
+			  "a P-256 suite joined an X25519 accept set");
+			/* The MAC is narrower than the hash for the first
+			 * time, which is what the mac1 offset depends on.
+			 */
+			T(wg_suite_stock.layout->mac_len == 16 &&
+			  wg_suite_stock.layout->hash_len == 32,
+			  "stock's mac and hash lengths are %u and %u",
+			  wg_suite_stock.layout->mac_len,
+			  wg_suite_stock.layout->hash_len);
+			T(wg_wire_mac1_offset(wg_suite_stock.layout, 148) ==
+				  148 - 32,
+			  "stock's mac1 is not 32 bytes from the end");
+		}
+
+		/* By name over everything the module implements, which is how
+		 * configuration reaches it before any device accepts it.
+		 */
+		T(wg_suite_by_name("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s") ==
+			  &wg_suite_stock,
+		  "the stock suite is not resolvable by name");
+#endif
 		T(ix.n == 3, "a refused add grew the index to %u, want 3", ix.n);
 
 		/* --- the name tail on the wire --- */

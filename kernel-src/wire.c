@@ -206,9 +206,92 @@ const struct wg_suite wg_suite_sha384 = {
 	.hash = &wg_hash_sha384,
 };
 
+/* Stock WireGuard, which is to say Noise_IKpsk2 with X25519, BLAKE2s and
+ * ChaCha20-Poly1305, and nothing of ours in it.
+ *
+ *   initiation  4 + 4 + 32 + (32+16) + (12+16) + 16 + 16 = 148
+ *   response    4 + 4 + 4  + 32 + 16 + 16 + 16           =  92
+ *   cookie      4 + 4 + 24 + (16+16)                     =  64
+ *
+ * 148 and 92 were MEASURED on the wire, from stock's own kernel module and from
+ * upstream wireguard-go, by kernel-rig/step44-stocklengths.sh. They are not
+ * derived from this file and this file does not get to be right about them.
+ *
+ * Two lengths here diverge from every suite before it, and between them they
+ * are why 6ytx.49.4 had to exist. The MAC is 16 while the hash is 32, so
+ * mac_len and hash_len are finally different numbers. And the cookie is 16,
+ * because a cookie IS a MAC output: the responder computes it as a keyed MAC of
+ * the source address and mac2 is then keyed by it, so its length is the MAC's
+ * and not the hash's. That rule, chosen for the SHA-384 suite, predicts stock's
+ * 64-byte cookie reply rather than being fitted to it.
+ *
+ * The identifier is stock's, verified byte for byte against the authoritative
+ * source, the in-tree module at wireguard-linux-compat/src/noise.c:29, where it
+ * is sized to exactly strlen with no NUL. A C string literal here adds a NUL
+ * that strlen does not count, so the bytes hashed are the same 34.
+ *
+ * Deliberately NOT in a device's default accept set: a device is an X25519
+ * device or a P-256 device, never both, so speaking stock is something a device
+ * is configured into rather than something every device offers.
+ */
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+
+#define WG_WIRE_ASSERT_STOCK_INITIATION                                      \
+	(WG_WIRE_HEADER_LEN + WG_WIRE_INDEX_LEN + CURVE25519_KEYSIZE +       \
+	 (CURVE25519_KEYSIZE + CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE) +        \
+	 (NOISE_TIMESTAMP_LEN + CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE) +       \
+	 2 * WG_STOCK_MAC_LEN)
+#define WG_WIRE_ASSERT_STOCK_RESPONSE                                        \
+	(WG_WIRE_HEADER_LEN + 2 * WG_WIRE_INDEX_LEN + CURVE25519_KEYSIZE +   \
+	 CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE + 2 * WG_STOCK_MAC_LEN)
+#define WG_WIRE_ASSERT_STOCK_COOKIE                                          \
+	(WG_WIRE_HEADER_LEN + WG_WIRE_INDEX_LEN +                            \
+	 XCHACHA20_POLY1305_AEAD_NONCE_SIZE +                                \
+	 (WG_STOCK_MAC_LEN + CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE))
+
+/* Keyed BLAKE2s-128: sixteen bytes, and the one number here that is a choice of
+ * stock's rather than a property of an algorithm.
+ */
+#define WG_STOCK_MAC_LEN 16
+
+static_assert(WG_WIRE_ASSERT_STOCK_INITIATION == 148,
+	      "stock initiation size changed; 148 was measured on the wire");
+static_assert(WG_WIRE_ASSERT_STOCK_RESPONSE == 92,
+	      "stock response size changed; 92 was measured on the wire");
+static_assert(WG_WIRE_ASSERT_STOCK_COOKIE == 64,
+	      "stock cookie reply size changed; a cookie is a MAC output, so 64");
+static_assert(WG_WIRE_MAX_HANDSHAKE_LEN >= WG_WIRE_ASSERT_STOCK_INITIATION,
+	      "max handshake buffer is smaller than a stock initiation");
+
+static const struct wg_wire_layout stock_layout = {
+	.public_key_len = CURVE25519_KEYSIZE,
+	.private_key_len = CURVE25519_KEYSIZE,
+	.hash_len = BLAKE2S_OUTBYTES,
+	.authtag_len = CHACHA20_POLY1305_AEAD_AUTHTAG_SIZE,
+	.mac_len = WG_STOCK_MAC_LEN,
+	.cookie_len = WG_STOCK_MAC_LEN,
+	.cookie_nonce_len = XCHACHA20_POLY1305_AEAD_NONCE_SIZE,
+};
+
+const struct wg_suite wg_suite_stock = {
+	.id = WG_SUITE_STOCK,
+	.name = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s",
+	.layout = &stock_layout,
+	.identifier = "WireGuard v1 zx2c4 Jason@zx2c4.com",
+	.dh = &wg_dh_x25519,
+	.aead = &wg_aead_chacha20poly1305,
+	.cookie_aead = &wg_cookie_aead_xchacha20poly1305,
+	.hash = &wg_hash_blake2s,
+};
+
+#endif /* WG_HAVE_STOCK_PRIMITIVES */
+
 const struct wg_suite *const wg_known_suites[] = {
 	&wg_suite_legacy,
 	&wg_suite_sha384,
+#ifdef WG_HAVE_STOCK_PRIMITIVES
+	&wg_suite_stock,
+#endif
 };
 const unsigned int wg_known_suites_n = ARRAY_SIZE(wg_known_suites);
 
