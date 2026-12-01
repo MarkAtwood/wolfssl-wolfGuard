@@ -23,7 +23,18 @@ static const struct nla_policy device_policy[WGDEVICE_A_MAX + 1] = {
 	[WGDEVICE_A_IFINDEX]		= { .type = NLA_U32 },
 	[WGDEVICE_A_IFNAME]		= { .type = NLA_NUL_STRING, .len = IFNAMSIZ - 1 },
 	[WGDEVICE_A_PRIVATE_KEY]	= NLA_POLICY_EXACT_LEN(NOISE_PRIVATE_KEY_LEN),
-	[WGDEVICE_A_PUBLIC_KEY]		= NLA_POLICY_EXACT_LEN(NOISE_PUBLIC_KEY_LEN),
+	/* A public key's length is the CURVE's, and a device can be configured
+	 * onto either one, so the policy bounds it and the handler checks it
+	 * against the suite. Pinned at 65 here, a 32-byte X25519 key was
+	 * refused by netlink before any of our code saw it.
+	 *
+	 * Deliberately NOT a length the suite is inferred from: the key length
+	 * is validated against the configured suite, never used to pick one.
+	 * Two encodings of one curve are the same length, so a switch on
+	 * keysize answers a question it cannot actually answer.
+	 */
+	[WGDEVICE_A_PUBLIC_KEY]		= { .type = NLA_BINARY,
+					    .len = WG_MAX_PUBLIC_KEY_LEN },
 	[WGDEVICE_A_FLAGS]		= { .type = NLA_U32 },
 	[WGDEVICE_A_LISTEN_PORT]	= { .type = NLA_U16 },
 	[WGDEVICE_A_FWMARK]		= { .type = NLA_U32 },
@@ -45,8 +56,44 @@ static const struct nla_policy suite_policy[WGSUITE_A_MAX + 1] = {
 					    .len = WG_SUITE_NAME_MAX - 1 }
 };
 
+/* The public key length this device's curve uses, or 0 for a device with no
+ * suites, which can hold no identity either.
+ */
+static size_t device_public_key_len(const struct wg_device *wg)
+{
+	const struct wg_dh_ops *dh = wg_suite_index_dh(&wg->suites);
+
+	return dh ? dh->public_key_len : 0;
+}
+
+/* Copies a peer's public key out of a netlink attribute into a buffer of
+ * MAXIMUM width, zero padded.
+ *
+ * Every public key the module stores is a max-width buffer whose tail is zero,
+ * and the peer hash table hashes and compares that whole width. That is correct
+ * because a device has one curve and so one key length, and it is why this copy
+ * exists: handing the hash table the attribute itself would have it read
+ * WG_MAX_PUBLIC_KEY_LEN bytes from a 32-byte attribute.
+ *
+ * Returns false if the attribute is not exactly the length this device's curve
+ * uses.
+ */
+static bool peer_public_key_copy(const struct wg_device *wg,
+				 const struct nlattr *attr,
+				 u8 out[WG_MAX_PUBLIC_KEY_LEN])
+{
+	const size_t want = device_public_key_len(wg);
+
+	if (!want || !attr || (size_t)nla_len(attr) != want)
+		return false;
+	memset(out, 0, WG_MAX_PUBLIC_KEY_LEN);
+	memcpy(out, nla_data(attr), want);
+	return true;
+}
+
 static const struct nla_policy peer_policy[WGPEER_A_MAX + 1] = {
-	[WGPEER_A_PUBLIC_KEY]				= NLA_POLICY_EXACT_LEN(NOISE_PUBLIC_KEY_LEN),
+	[WGPEER_A_PUBLIC_KEY]				= { .type = NLA_BINARY,
+							    .len = WG_MAX_PUBLIC_KEY_LEN },
 	[WGPEER_A_PRESHARED_KEY]			= NLA_POLICY_EXACT_LEN(NOISE_SYMMETRIC_KEY_LEN),
 	[WGPEER_A_FLAGS]				= { .type = NLA_U32 },
 	[WGPEER_A_ENDPOINT]				= NLA_POLICY_MIN_LEN(sizeof(struct sockaddr)),
@@ -136,7 +183,14 @@ get_peer(struct wg_peer *peer, struct sk_buff *skb, struct dump_ctx *ctx)
 		WC_DEBUG_PR_NEG_RET(-EMSGSIZE);
 
 	down_read(&peer->handshake.lock);
-	fail = nla_put(skb, WGPEER_A_PUBLIC_KEY, NOISE_PUBLIC_KEY_LEN,
+	/* The peer's own suite decides how much of the max-width buffer is key.
+	 * Reporting the whole width would hand a configuration tool 33 bytes of
+	 * zero padding as part of an X25519 key.
+	 */
+	fail = nla_put(skb, WGPEER_A_PUBLIC_KEY,
+		       peer->handshake.suite ?
+			       peer->handshake.suite->layout->public_key_len :
+			       device_public_key_len(peer->device),
 		       peer->handshake.remote_static);
 	/* Read under the same lock as the key: both are handshake state, and
 	 * reporting a suite that has since changed would be worse than
@@ -276,7 +330,7 @@ static int wg_get_device_dump(struct sk_buff *skb, struct netlink_callback *cb)
 				    NOISE_PRIVATE_KEY_LEN,
 				    wg->static_identity.static_private) ||
 			    nla_put(skb, WGDEVICE_A_PUBLIC_KEY,
-				    NOISE_PUBLIC_KEY_LEN,
+				    device_public_key_len(wg),
 				    wg->static_identity.static_public)) {
 				up_read(&wg->static_identity.lock);
 				goto out;
@@ -425,17 +479,20 @@ static int set_allowedip(struct wg_peer *peer, struct nlattr **attrs)
 
 static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 {
+	u8 public_key_buf[WG_MAX_PUBLIC_KEY_LEN];
 	u8 *public_key = NULL, *preshared_key = NULL;
 	struct wg_peer *peer = NULL;
 	u32 flags = 0;
 	int ret;
 
 	ret = -EINVAL;
-	if (attrs[WGPEER_A_PUBLIC_KEY] &&
-	    nla_len(attrs[WGPEER_A_PUBLIC_KEY]) == NOISE_PUBLIC_KEY_LEN)
-		public_key = nla_data(attrs[WGPEER_A_PUBLIC_KEY]);
-	else
+	if (!peer_public_key_copy(wg, attrs[WGPEER_A_PUBLIC_KEY],
+				  public_key_buf)) {
+		pr_err("wolfguard: %s: a peer's public key must be %zu bytes for this device's key exchange\n",
+		       wg->dev->name, device_public_key_len(wg));
 		goto out;
+	}
+	public_key = public_key_buf;
 	if (attrs[WGPEER_A_PRESHARED_KEY] &&
 	    nla_len(attrs[WGPEER_A_PRESHARED_KEY]) == NOISE_SYMMETRIC_KEY_LEN)
 		preshared_key = nla_data(attrs[WGPEER_A_PRESHARED_KEY]);
@@ -452,8 +509,7 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 			goto out;
 	}
 
-	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable,
-					  nla_data(attrs[WGPEER_A_PUBLIC_KEY]));
+	peer = wg_pubkey_hashtable_lookup(wg->peer_hashtable, public_key);
 	ret = 0;
 	if (!peer) { /* Peer doesn't exist yet. Add a new one. */
 		if (flags & (WGPEER_F_REMOVE_ME | WGPEER_F_UPDATE_ONLY))
@@ -464,9 +520,8 @@ static int set_peer(struct wg_device *wg, struct nlattr **attrs)
 
 		down_read(&wg->static_identity.lock);
 		if (wg->static_identity.has_identity &&
-		    !memcmp(nla_data(attrs[WGPEER_A_PUBLIC_KEY]),
-			    wg->static_identity.static_public,
-			    NOISE_PUBLIC_KEY_LEN)) {
+		    !memcmp(public_key, wg->static_identity.static_public,
+			    WG_MAX_PUBLIC_KEY_LEN)) {
 			/* We silently ignore peers that have the same public
 			 * key as the device. The reason we do it silently is
 			 * that we'd like for people to be able to reuse the
@@ -742,7 +797,7 @@ static int wg_set_device(struct sk_buff *skb, struct genl_info *info)
 	    nla_len(info->attrs[WGDEVICE_A_PRIVATE_KEY]) ==
 		    NOISE_PRIVATE_KEY_LEN) {
 		u8 *private_key = nla_data(info->attrs[WGDEVICE_A_PRIVATE_KEY]);
-		u8 public_key[NOISE_PUBLIC_KEY_LEN];
+		u8 public_key[WG_MAX_PUBLIC_KEY_LEN];
 		struct wg_peer *peer, *temp;
 
 		if (wg->static_identity.has_identity &&
@@ -809,10 +864,32 @@ out_nodev:
 	WC_DEBUG_PR_NEG_RET(ret);
 }
 
+/* The key exchange a device-less key command should use.
+ *
+ * These two commands answer for the module rather than for an interface, so
+ * there is no accept set to ask. WGDEVICE_A_LOCAL_SUITE names the suite whose
+ * curve is wanted; without it the answer is the deployed exchange, which is
+ * what every existing caller means and what keeps wg(8) working unchanged.
+ *
+ * Returns NULL for a named suite this build does not implement, which the
+ * caller turns into -EOPNOTSUPP rather than silently answering on the wrong
+ * curve.
+ */
+static const struct wg_dh_ops *key_command_dh(struct genl_info *info)
+{
+	const struct wg_suite *suite;
+
+	if (!info->attrs[WGDEVICE_A_LOCAL_SUITE])
+		return &wg_dh_p256;
+	suite = wg_suite_by_name(nla_data(info->attrs[WGDEVICE_A_LOCAL_SUITE]));
+	return suite ? suite->dh : NULL;
+}
+
 static int wg_nl_generate_privkey(struct sk_buff *skb, struct genl_info *info)
 {
 	int ret = -ENOMEM;
 	u8 *private = NULL, *public = NULL;
+	const struct wg_dh_ops *dh;
 	struct sk_buff *reply = NULL;
 	void *hdr = NULL;
 
@@ -821,25 +898,22 @@ static int wg_nl_generate_privkey(struct sk_buff *skb, struct genl_info *info)
 	if (info->genlhdr->cmd != WG_CMD_GEN_PRIVKEY)
 		return -EINVAL;
 
-	private = (u8 *)malloc(NOISE_PRIVATE_KEY_LEN);
+	dh = key_command_dh(info);
+	if (! dh)
+		return -EOPNOTSUPP;
+
+	private = (u8 *)malloc(dh->private_key_len);
 	if (! private)
 		goto out;
-	public = (u8 *)malloc(NOISE_PUBLIC_KEY_LEN);
+	public = (u8 *)malloc(dh->public_key_len);
 	if (! public)
 		goto out;
 	reply = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (! reply)
 		goto out;
 
-	/* No device, so no accept set and no curve to ask: this command answers
-	 * for the module rather than for an interface, and names the deployed
-	 * exchange explicitly. Letting the caller choose is
-	 * WOLFGUARD-AGILITY-6ytx.49.7, which is what an X25519 device needs,
-	 * and the hardcoding is named here rather than hidden in a wc_ call so
-	 * that the one place it has to change is visible.
-	 */
-	ret = wg_dh_p256.keypair(private, NOISE_PRIVATE_KEY_LEN,
-				 public, NOISE_PUBLIC_KEY_LEN);
+	ret = dh->keypair(private, dh->private_key_len,
+			  public, dh->public_key_len);
 	if (ret) {
 		pr_err("wolfguard: generating a key pair failed with code %d\n", ret);
 		ret = -ENOKEY;
@@ -852,10 +926,10 @@ static int wg_nl_generate_privkey(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
-	ret = nla_put(reply, WGDEVICE_A_PRIVATE_KEY, NOISE_PRIVATE_KEY_LEN, private);
+	ret = nla_put(reply, WGDEVICE_A_PRIVATE_KEY, dh->private_key_len, private);
 	if (ret < 0)
 		goto out;
-	ret = nla_put(reply, WGDEVICE_A_PUBLIC_KEY, NOISE_PUBLIC_KEY_LEN, public);
+	ret = nla_put(reply, WGDEVICE_A_PUBLIC_KEY, dh->public_key_len, public);
 	if (ret < 0)
 		goto out;
 
@@ -898,6 +972,7 @@ static int wg_nl_derive_pubkey(struct sk_buff *skb, struct genl_info *info)
 {
 	int ret = -ENOMEM;
 	struct nlattr *priv_attr;
+	const struct wg_dh_ops *dh;
 	u8 *private; /* note, not const -- see below. */
 	u8 *public = NULL;
 	struct sk_buff *reply = NULL;
@@ -908,25 +983,26 @@ static int wg_nl_derive_pubkey(struct sk_buff *skb, struct genl_info *info)
 	if (info->genlhdr->cmd != WG_CMD_DERIVE_PUBKEY)
 		return -EINVAL;
 
+	dh = key_command_dh(info);
+	if (! dh)
+		return -EOPNOTSUPP;
+
 	priv_attr = info->attrs[WGDEVICE_A_PRIVATE_KEY];
 	if (! priv_attr)
 		return -EINVAL;
-	if (nla_len(priv_attr) != NOISE_PRIVATE_KEY_LEN)
+	if ((size_t)nla_len(priv_attr) != dh->private_key_len)
 		return -EINVAL;
 	private = nla_data(priv_attr);
 
-	public = (u8 *)malloc(NOISE_PUBLIC_KEY_LEN);
+	public = (u8 *)malloc(dh->public_key_len);
 	if (! public)
 		goto out;
 	reply = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (! reply)
 		goto out;
 
-	/* As above: the deployed exchange, named, until 6ytx.49.7 lets the
-	 * caller say which curve its private key is on.
-	 */
-	ret = wg_dh_p256.derive_public(private, NOISE_PRIVATE_KEY_LEN,
-				       public, NOISE_PUBLIC_KEY_LEN);
+	ret = dh->derive_public(private, dh->private_key_len,
+				public, dh->public_key_len);
 
 	if (ret) {
 		pr_err("wolfguard: deriving a public key failed with code %d\n", ret);
@@ -940,7 +1016,7 @@ static int wg_nl_derive_pubkey(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
-	ret = nla_put(reply, WGDEVICE_A_PUBLIC_KEY, NOISE_PUBLIC_KEY_LEN, public);
+	ret = nla_put(reply, WGDEVICE_A_PUBLIC_KEY, dh->public_key_len, public);
 	if (ret < 0)
 		goto out;
 

@@ -227,7 +227,11 @@ again:
 		peer_nest = mnl_attr_nest_start_check(nlh, SOCKET_BUFFER_SIZE, 0);
 		if (!peer_nest)
 			goto toobig_peers;
-		if (!mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PUBLIC_KEY, sizeof(peer->public_key), peer->public_key))
+		/* The key's length, not the buffer's. sizeof here sent 65 bytes
+		 * of a 32-byte X25519 key followed by its zero padding, which
+		 * the kernel refuses as the wrong length for its curve.
+		 */
+		if (!mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PUBLIC_KEY, wgpeer_public_key_len(peer), peer->public_key))
 			goto toobig_peers;
 		if (peer->flags & WGPEER_REMOVE_ME)
 			flags |= WGPEER_F_REMOVE_ME;
@@ -382,8 +386,16 @@ static int parse_peer(const struct nlattr *attr, void *data)
 	case WGPEER_A_UNSPEC:
 		break;
 	case WGPEER_A_PUBLIC_KEY:
-		if (mnl_attr_get_payload_len(attr) == sizeof(peer->public_key)) {
-			memcpy(peer->public_key, mnl_attr_get_payload(attr), sizeof(peer->public_key));
+		/* However long the kernel says, up to the buffer. The length is
+		 * data here: it is the curve the device is on, which this tool
+		 * learns from the reply rather than assuming.
+		 */
+		if (mnl_attr_get_payload_len(attr) &&
+		    mnl_attr_get_payload_len(attr) <= sizeof(peer->public_key)) {
+			memset(peer->public_key, 0, sizeof(peer->public_key));
+			peer->public_key_len = mnl_attr_get_payload_len(attr);
+			memcpy(peer->public_key, mnl_attr_get_payload(attr),
+			       peer->public_key_len);
 			peer->flags |= WGPEER_HAS_PUBLIC_KEY;
 		}
 		break;
@@ -526,8 +538,12 @@ static int parse_device(const struct nlattr *attr, void *data)
 		}
 		break;
 	case WGDEVICE_A_PUBLIC_KEY:
-		if (mnl_attr_get_payload_len(attr) == sizeof(device->public_key)) {
-			memcpy(device->public_key, mnl_attr_get_payload(attr), sizeof(device->public_key));
+		if (mnl_attr_get_payload_len(attr) &&
+		    mnl_attr_get_payload_len(attr) <= sizeof(device->public_key)) {
+			memset(device->public_key, 0, sizeof(device->public_key));
+			device->public_key_len = mnl_attr_get_payload_len(attr);
+			memcpy(device->public_key, mnl_attr_get_payload(attr),
+			       device->public_key_len);
 			device->flags |= WGDEVICE_HAS_PUBLIC_KEY;
 		}
 		break;
@@ -660,13 +676,14 @@ static int parse_privkey(const struct nlattr *attr, void *data)
 	case WGDEVICE_A_PUBLIC_KEY:
 		if (! privkey->pubkey)
 			return MNL_CB_OK;
-		if (mnl_attr_get_payload_len(attr) != WG_PUBLIC_KEY_LEN)
+		if (!mnl_attr_get_payload_len(attr) ||
+		    mnl_attr_get_payload_len(attr) > WG_MAX_PUBLIC_KEY_LEN)
 			return MNL_CB_ERROR;
-		*privkey->pubkey_len = WG_PUBLIC_KEY_LEN;
-		*privkey->pubkey = malloc(WG_PUBLIC_KEY_LEN);
+		*privkey->pubkey_len = mnl_attr_get_payload_len(attr);
+		*privkey->pubkey = malloc(*privkey->pubkey_len);
 		if (! *privkey->pubkey)
 			return MNL_CB_ERROR;
-		memcpy(*privkey->pubkey, mnl_attr_get_payload(attr), WG_PUBLIC_KEY_LEN);
+		memcpy(*privkey->pubkey, mnl_attr_get_payload(attr), *privkey->pubkey_len);
 		break;
 	}
 

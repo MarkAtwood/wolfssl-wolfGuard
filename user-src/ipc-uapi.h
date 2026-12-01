@@ -93,7 +93,7 @@ static int userspace_set_device(struct wgdevice *dev)
 	}
 
 	for_each_wgpeer(dev, peer) {
-		if (!wg_to_hex(hex, WG_HEX_LEN(WG_PUBLIC_KEY_LEN), peer->public_key, sizeof(peer->public_key))) {
+		if (!wg_to_hex(hex, sizeof(hex), peer->public_key, wgpeer_public_key_len(peer))) {
 			ret = -EINVAL;
 			goto out;
 		}

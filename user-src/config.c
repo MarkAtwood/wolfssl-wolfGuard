@@ -115,13 +115,41 @@ static inline bool parse_private_key(uint8_t key[static WG_PRIVATE_KEY_LEN], con
 	return true;
 }
 
-static inline bool parse_public_key(uint8_t key[static WG_PUBLIC_KEY_LEN], const char *value, size_t value_len)
+/* The public key length this configuration implies.
+ *
+ * It is the DEVICE's, never the peer's. One curve per device: all three of
+ * Noise_IKpsk2's DH operations involve the static key, so every peer of a
+ * device has a key on that device's curve, and a per-peer suite can differ only
+ * in its hash and AEAD. So a peer's key length does not depend on the peer's
+ * suite and the order of `peer` and `suite` on a command line does not matter.
+ *
+ * What it does depend on is the device naming its suite in the SAME
+ * configuration as the keys, because this is parsed before anything is sent and
+ * so cannot ask the kernel what curve an existing device is on. That is the
+ * same ordering the kernel requires of an accept set and a private key, and it
+ * is what a config file does anyway. See 6ytx.49.7 for the remaining case.
+ */
+static size_t config_public_key_len(const struct wgdevice *dev)
 {
-	if (!wg_from_base64(key, WG_PUBLIC_KEY_LEN, value, value_len)) {
-		fprintf(stderr, "Public key is not the correct length or format: `%s'\n", value);
-		memset(key, 0, WG_PUBLIC_KEY_LEN);
+	if (dev && dev->local_suite[0])
+		return wg_suite_public_key_len(dev->local_suite);
+	if (dev && dev->first_suite)
+		return wg_suite_public_key_len(dev->first_suite->name);
+	return WG_PUBLIC_KEY_LEN;
+}
+
+static inline bool parse_public_key(uint8_t key[static WG_MAX_PUBLIC_KEY_LEN],
+				    size_t *key_len, size_t want,
+				    const char *value, size_t value_len)
+{
+	memset(key, 0, WG_MAX_PUBLIC_KEY_LEN);
+	if (!wg_from_base64(key, want, value, value_len)) {
+		fprintf(stderr, "Public key is not %zu bytes, which is what this device's key exchange uses, or is not valid base64: `%s'\n",
+			want, value);
+		memset(key, 0, WG_MAX_PUBLIC_KEY_LEN);
 		return false;
 	}
+	*key_len = want;
 	return true;
 }
 
@@ -576,7 +604,10 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 		if (key_match("Endpoint"))
 			ret = parse_endpoint(&ctx->last_peer->endpoint.addr, value);
 		else if (key_match("PublicKey")) {
-			ret = parse_public_key(ctx->last_peer->public_key, value, value_len);
+			ret = parse_public_key(ctx->last_peer->public_key,
+					       &ctx->last_peer->public_key_len,
+					       config_public_key_len(ctx->device),
+					       value, value_len);
 			if (ret)
 				ctx->last_peer->flags |= WGPEER_HAS_PUBLIC_KEY;
 		} else if (key_match("AllowedIPs"))
@@ -768,7 +799,10 @@ struct wgdevice *config_read_cmd(char *argv[], int argc)
 			else
 				device->first_peer = new_peer;
 			peer = new_peer;
-			if (!parse_public_key(peer->public_key, argv[1], strlen(argv[1])))
+			if (!parse_public_key(peer->public_key,
+					      &peer->public_key_len,
+					      config_public_key_len(device),
+					      argv[1], strlen(argv[1])))
 				goto error;
 			peer->flags |= WGPEER_HAS_PUBLIC_KEY;
 			argv += 2;

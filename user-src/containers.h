@@ -37,6 +37,45 @@
     #define WG_SYMMETRIC_KEY_LEN 32 /* AES_256_KEY_SIZE */
 #endif
 
+/* The widest public key any suite this tool can configure uses, which is what
+ * SIZES a buffer. WG_PUBLIC_KEY_LEN is the DEPLOYED length and is what a key is
+ * when nothing says otherwise; the two are the same number today because the
+ * uncompressed P-256 point is the longest, and keeping them separate is what
+ * makes a 32-byte X25519 key expressible.
+ */
+#define WG_MAX_PUBLIC_KEY_LEN 65
+
+/* How long a public key is under a named suite, or the deployed length for an
+ * empty or unrecognised name.
+ *
+ * A small table rather than a question asked of the kernel, because a
+ * configuration is parsed before any of it is sent, and because userspace
+ * already has to know these names. It is NOT used to infer a suite from a key:
+ * the suite is always named, and this says how long that suite's keys are so a
+ * wrong length is a legible error instead of a handshake that never completes.
+ */
+static inline size_t wg_suite_public_key_len(const char *suite_name)
+{
+	static const struct {
+		const char *name;
+		size_t len;
+	} known[] = {
+		{ "Noise_IKpsk2_SECP256R1_AesGcm_SHA256", 65 },
+		{ ":P-256:HKDF-SHA-256:AEAD_AES_256_GCM", 65 },
+		{ ":P-256:HKDF-SHA-384:AEAD_AES_256_GCM", 65 },
+		{ "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", 32 },
+	};
+	size_t i;
+
+	if (!suite_name || !suite_name[0])
+		return WG_PUBLIC_KEY_LEN;
+	for (i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+		if (!strcmp(suite_name, known[i].name))
+			return known[i].len;
+	}
+	return WG_PUBLIC_KEY_LEN;
+}
+
 #define WG_KEY_LEN_MAX ((WG_PUBLIC_KEY_LEN > WG_PRIVATE_KEY_LEN) ?     \
                         ((WG_PUBLIC_KEY_LEN > WG_SYMMETRIC_KEY_LEN) ?  \
                          WG_PUBLIC_KEY_LEN :                           \
@@ -83,7 +122,11 @@ enum {
 struct wgpeer {
 	uint32_t flags;
 
-	uint8_t public_key[WG_PUBLIC_KEY_LEN];
+	uint8_t public_key[WG_MAX_PUBLIC_KEY_LEN];
+	/* How many of those bytes are the key. Zero means the deployed length,
+	 * so every path that predates a second curve keeps working untouched.
+	 */
+	size_t public_key_len;
 	uint8_t preshared_key[WG_SYMMETRIC_KEY_LEN];
 
 	union {
@@ -129,7 +172,9 @@ struct wgdevice {
 
 	uint32_t flags;
 
-	uint8_t public_key[WG_PUBLIC_KEY_LEN];
+	uint8_t public_key[WG_MAX_PUBLIC_KEY_LEN];
+	/* As for a peer: zero means the deployed length. */
+	size_t public_key_len;
 	uint8_t private_key[WG_PRIVATE_KEY_LEN];
 
 	uint32_t fwmark;
@@ -156,6 +201,20 @@ struct wgdevice {
 static inline void memzero_explicit(void *p, size_t len) {
     static void *(* const volatile memset_func)(void *, int, size_t) = memset;
     (void)memset_func(p, 0, len);
+}
+
+/* The length of a peer's or a device's public key, resolving the zero default.
+ * Every reader goes through these rather than sizeof, because the buffer is
+ * sized by the maximum and the key is as long as its curve.
+ */
+static inline size_t wgpeer_public_key_len(const struct wgpeer *peer)
+{
+	return peer->public_key_len ? peer->public_key_len : WG_PUBLIC_KEY_LEN;
+}
+
+static inline size_t wgdevice_public_key_len(const struct wgdevice *dev)
+{
+	return dev->public_key_len ? dev->public_key_len : WG_PUBLIC_KEY_LEN;
 }
 
 /* Append a name to the accept set. The caller has already decided the name is

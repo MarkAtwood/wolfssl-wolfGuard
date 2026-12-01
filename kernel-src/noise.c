@@ -147,9 +147,19 @@ void wg_noise_handshake_init(struct noise_handshake *handshake,
 	/* A new peer inherits the device's outbound suite; WGPEER_A_SUITE
 	 * overrides it per peer, and consume_initiation replaces it with
 	 * whatever an inbound handshake resolved to.
+	 *
+	 * The fallback is the device's FIRST ACCEPTED suite rather than the
+	 * deployed one as a constant. They are the same thing on a default
+	 * device and not on a device configured onto another curve, where
+	 * falling back to a constant would hand the peer a suite the device
+	 * does not accept and cannot answer a response under. The same
+	 * correction was needed in the Rust device.
 	 */
-	handshake->suite = peer->device->local_suite ?
-			   peer->device->local_suite : &wg_suite_legacy;
+	handshake->suite = peer->device->local_suite;
+	if (!handshake->suite)
+		handshake->suite = peer->device->suites.n ?
+				   peer->device->suites.suites[0] :
+				   &wg_suite_legacy;
 
 	memcpy(handshake->remote_static, peer_public_key,
 	       handshake->suite->layout->public_key_len);

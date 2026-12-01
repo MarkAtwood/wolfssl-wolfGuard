@@ -62,7 +62,7 @@ int showconf_main(int argc, char *argv[])
 	}
 	printf("\n");
 	for_each_wgpeer(device, peer) {
-		if (!wg_to_base64(base64, WG_BASE64_LEN(WG_PUBLIC_KEY_LEN), peer->public_key, sizeof(peer->public_key))) {
+		if (!wg_to_base64(base64, sizeof(base64), peer->public_key, wgpeer_public_key_len(peer))) {
 			fprintf(stderr, "wg_to_base64() failed.\n");
 			goto cleanup;
 		}

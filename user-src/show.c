@@ -75,11 +75,16 @@ static char *private_key(const uint8_t key[static WG_PRIVATE_KEY_LEN], char base
 	return base64;
 }
 
-static char *public_key(const uint8_t key[static WG_PUBLIC_KEY_LEN])
+/* A public key is as long as its curve, so the length comes in with the key.
+ * The buffer is sized by the maximum and the encoding stops at key_len, which
+ * is what keeps 33 bytes of zero padding out of a printed X25519 key.
+ */
+static char *public_key(const uint8_t key[static WG_MAX_PUBLIC_KEY_LEN],
+			size_t key_len)
 {
-	static char base64[WG_BASE64_LEN(WG_PUBLIC_KEY_LEN)];
+	static char base64[WG_BASE64_LEN(WG_MAX_PUBLIC_KEY_LEN)];
 
-	if (! wg_to_base64(base64, sizeof(base64), key, WG_PUBLIC_KEY_LEN))
+	if (! wg_to_base64(base64, sizeof(base64), key, key_len))
 		return "(error)";
 	return base64;
 }
@@ -98,11 +103,12 @@ static char *maybe_private_key(const uint8_t maybe_key[static WG_PRIVATE_KEY_LEN
 	return private_key(maybe_key, base64);
 }
 
-static char *maybe_public_key(const uint8_t maybe_key[static WG_PUBLIC_KEY_LEN], bool have_it)
+static char *maybe_public_key(const uint8_t maybe_key[static WG_MAX_PUBLIC_KEY_LEN],
+			      size_t key_len, bool have_it)
 {
 	if (!have_it)
 		return "(none)";
-	return public_key(maybe_key);
+	return public_key(maybe_key, key_len);
 }
 
 static char *maybe_preshared_key(const uint8_t maybe_key[static WG_SYMMETRIC_KEY_LEN], char base64[WG_BASE64_LEN(WG_SYMMETRIC_KEY_LEN)], bool have_it)
@@ -260,7 +266,7 @@ static void pretty_print(struct wgdevice *device)
 	terminal_printf(TERMINAL_RESET);
 	terminal_printf(TERMINAL_FG_GREEN TERMINAL_BOLD "interface" TERMINAL_RESET ": " TERMINAL_FG_GREEN "%s" TERMINAL_RESET "\n", device->name);
 	if (device->flags & WGDEVICE_HAS_PUBLIC_KEY)
-		terminal_printf("  " TERMINAL_BOLD "public key" TERMINAL_RESET ": %s\n", public_key(device->public_key));
+		terminal_printf("  " TERMINAL_BOLD "public key" TERMINAL_RESET ": %s\n", public_key(device->public_key, wgdevice_public_key_len(device)));
 	if (device->flags & WGDEVICE_HAS_PRIVATE_KEY)
 		terminal_printf("  " TERMINAL_BOLD "private key" TERMINAL_RESET ": %s\n", masked_private_key(device->private_key, base64_buf));
 	if (device->listen_port)
@@ -280,7 +286,7 @@ static void pretty_print(struct wgdevice *device)
 		terminal_printf("\n");
 	}
 	for_each_wgpeer(device, peer) {
-		terminal_printf(TERMINAL_FG_YELLOW TERMINAL_BOLD "peer" TERMINAL_RESET ": " TERMINAL_FG_YELLOW "%s" TERMINAL_RESET "\n", public_key(peer->public_key));
+		terminal_printf(TERMINAL_FG_YELLOW TERMINAL_BOLD "peer" TERMINAL_RESET ": " TERMINAL_FG_YELLOW "%s" TERMINAL_RESET "\n", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 		if (peer->flags & WGPEER_HAS_PRESHARED_KEY)
 			terminal_printf("  " TERMINAL_BOLD "preshared key" TERMINAL_RESET ": %s\n", masked_preshared_key(peer->preshared_key, base64_buf));
 		if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6)
@@ -317,7 +323,7 @@ static void dump_print(struct wgdevice *device, bool with_interface)
 	if (with_interface)
 		printf("%s\t", device->name);
 	printf("%s\t", maybe_private_key(device->private_key, base64_buf, device->flags & WGDEVICE_HAS_PRIVATE_KEY));
-	printf("%s\t", maybe_public_key(device->public_key, device->flags & WGDEVICE_HAS_PUBLIC_KEY));
+	printf("%s\t", maybe_public_key(device->public_key, wgdevice_public_key_len(device), device->flags & WGDEVICE_HAS_PUBLIC_KEY));
 	printf("%u\t", device->listen_port);
 	if (device->fwmark)
 		printf("0x%x\n", device->fwmark);
@@ -326,7 +332,7 @@ static void dump_print(struct wgdevice *device, bool with_interface)
 	for_each_wgpeer(device, peer) {
 		if (with_interface)
 			printf("%s\t", device->name);
-		printf("%s\t", public_key(peer->public_key));
+		printf("%s\t", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 		printf("%s\t", maybe_preshared_key(peer->preshared_key, base64_buf, peer->flags & WGPEER_HAS_PRESHARED_KEY));
 		if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6)
 			printf("%s\t", endpoint(&peer->endpoint.addr));
@@ -358,7 +364,7 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 	if (!strcmp(param, "public-key")) {
 		if (with_interface)
 			printf("%s\t", device->name);
-		printf("%s\n", maybe_public_key(device->public_key, device->flags & WGDEVICE_HAS_PUBLIC_KEY));
+		printf("%s\n", maybe_public_key(device->public_key, wgdevice_public_key_len(device), device->flags & WGDEVICE_HAS_PUBLIC_KEY));
 	} else if (!strcmp(param, "private-key")) {
 		if (with_interface)
 			printf("%s\t", device->name);
@@ -379,7 +385,7 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\t", public_key(peer->public_key));
+			printf("%s\t", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 			if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6)
 				printf("%s\n", endpoint(&peer->endpoint.addr));
 			else
@@ -389,7 +395,7 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\t", public_key(peer->public_key));
+			printf("%s\t", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 			if (peer->first_allowedip) {
 				for_each_wgallowedip(peer, allowedip)
 					printf("%s/%u%c", ip(allowedip), allowedip->cidr, allowedip->next_allowedip ? ' ' : '\n');
@@ -400,28 +406,28 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\t%llu\n", public_key(peer->public_key), (unsigned long long)peer->last_handshake_time.tv_sec);
+			printf("%s\t%llu\n", public_key(peer->public_key, wgpeer_public_key_len(peer)), (unsigned long long)peer->last_handshake_time.tv_sec);
 		}
 	} else if (!strcmp(param, "transfer")) {
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\t%" PRIu64 "\t%" PRIu64 "\n", public_key(peer->public_key), (uint64_t)peer->rx_bytes, (uint64_t)peer->tx_bytes);
+			printf("%s\t%" PRIu64 "\t%" PRIu64 "\n", public_key(peer->public_key, wgpeer_public_key_len(peer)), (uint64_t)peer->rx_bytes, (uint64_t)peer->tx_bytes);
 		}
 	} else if (!strcmp(param, "persistent-keepalive")) {
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
 			if (peer->persistent_keepalive_interval)
-				printf("%s\t%u\n", public_key(peer->public_key), peer->persistent_keepalive_interval);
+				printf("%s\t%u\n", public_key(peer->public_key, wgpeer_public_key_len(peer)), peer->persistent_keepalive_interval);
 			else
-				printf("%s\toff\n", public_key(peer->public_key));
+				printf("%s\toff\n", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 		}
 	} else if (!strcmp(param, "preshared-keys")) {
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\t", public_key(peer->public_key));
+			printf("%s\t", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 			printf("%s\n", maybe_preshared_key(peer->preshared_key, base64_buf, peer->flags & WGPEER_HAS_PRESHARED_KEY));
 		}
 		memzero_explicit(base64_buf, sizeof base64_buf);
@@ -429,7 +435,7 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
-			printf("%s\n", public_key(peer->public_key));
+			printf("%s\n", public_key(peer->public_key, wgpeer_public_key_len(peer)));
 		}
 	} else if (!strcmp(param, "dump"))
 		dump_print(device, with_interface);
